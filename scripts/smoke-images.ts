@@ -13,7 +13,7 @@ const commandEnv = validationEnvironment();
 // The host-side HTTP reader also talks only to the pod's loopback publications.
 process.env.NO_PROXY = commandEnv.NO_PROXY;
 process.env.no_proxy = commandEnv.no_proxy;
-// Emergent's database image from infra/charts/postgres/values.yaml.
+// Public CloudNativePG PostgreSQL 19 image used to qualify the release candidates.
 const postgresImage =
   "ghcr.io/cloudnative-pg/postgresql:19.0-202611201710-minimal-trixie@sha256:28f6604b4e142cadd8b0154ae82a5541e321d6f33b27fc5a054ced3dde53e6e8";
 

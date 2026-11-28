@@ -16,8 +16,8 @@ any change to the image's entrypoint.
   store in a directory that does not survive is a store that silently is not durable.
 - The `CMD` predates the guard. It was the same in the repository the log server came from, and the
   comment beside it still said the default was an ephemeral directory until this was recorded.
-- Nothing of ours is affected: pgxsinkit's and emergent's compose files pass their own arguments,
-  `--data-dir` included.
+- The pgxsinkit and downstream application compose configurations inspected at the time passed
+  their own arguments, `--data-dir` included.
 
 ## The options
 

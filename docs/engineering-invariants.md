@@ -88,7 +88,7 @@ and PostgreSQL 19 installed. The full check uses a frozen dependency install.
 - `validate:rust` runs format, engine Rust tests, the locked release build and Rust tests of the log server, and lint.
 - `validate:harness` runs typecheck, TypeScript unit tests and the complete PG19 engine suite at host concurrency. It also runs `validate:lifecycle`, a focused check on at most four CPUs.
 - `validate:protocol` runs the five log-server configurations against the release binary. Pass a configuration name such as `wal-small-chunk` to reproduce one failure.
-- `test:images` exercises both release images against Emergent’s pinned CloudNativePG image, with durable storage across restart. CI publishes the same tested image IDs.
+- `test:images` exercises both release images against the CloudNativePG PostgreSQL image pinned in `scripts/smoke-images.ts`, with durable storage across restart. CI publishes the same tested image IDs.
 
 The membership circuit’s default spill directory can outlive a process after a crash.
 Reclaim it only after acquiring its ownership lock. A PID can refer to different live

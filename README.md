@@ -85,7 +85,8 @@ bun run test:fuzz                          # random predicates against the oracl
 
 There is no local pre-push hook. CI runs full validation for pull requests, pushes to `develop`,
 and release tags. Before publication, the two candidate images must replicate a change, restart
-with their data intact and complete a purge against the CloudNativePG image pinned by Emergent.
+with their data intact and complete a purge against the CloudNativePG PostgreSQL image pinned in
+`scripts/smoke-images.ts`.
 
 The conformance invariant, asserted through the real stack: for any shape and any stream of
 operations, the set a client materialises equals what `SELECT … WHERE <predicate>` returns from a
