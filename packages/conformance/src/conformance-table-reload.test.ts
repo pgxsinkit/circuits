@@ -116,7 +116,12 @@ it("restarts to rebuild counts after reload discovers a same-schema replacement"
   await reloading;
   await h.startEngine();
   expect((await fetch(`${h.engineUrl}/shapes/${old.shapeId}`)).status).toBe(404);
+  // A replayed Relation message for the old OID can still take the resolve lock after boot.
+  // Wait for replication to process that WAL before creating a shape on the replacement.
+  await drainEngine(h);
   const replacement = await createShape(h, { table: "items" });
+  expect(replacement.shapeId).not.toBe(old.shapeId);
+  expect(await streamKeys(replacement.streamUrl)).toEqual([]);
   await pgQuery(h, "INSERT INTO items VALUES (2)");
   await drainEngine(h);
   expect(await streamKeys(replacement.streamUrl)).toEqual(["2"]);
