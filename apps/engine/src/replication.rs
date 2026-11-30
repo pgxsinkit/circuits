@@ -18,6 +18,8 @@
 //! position, so nothing is lost. (Acknowledgements are flushed on an interval, so a crash can
 //! re-deliver whole transactions. Delivery is therefore at-least-once; the sequencer restores
 //! exactly-once effect by de-duplicating on the stamped `(lsn, seq)`.)
+//! Recovery decodes from the slot even when the change log has already landed later data. Schema
+//! callbacks still run on replay. A confirmed prefix of the log only suppresses re-appending rows.
 //!
 //! **Large transactions do not have to fit in memory** (ADR-0003). The buffer between `Begin` and
 //! `Commit` is a [`TxnBuffer`]: past `CIRCUITS_TXN_MEMORY_BYTES` it spills to a local
@@ -39,7 +41,8 @@
 //!
 //! Each envelope is stamped with its transaction's COMMIT LSN (not the per-change record LSN), so
 //! the backfill/replication boundary (see `pg::SnapshotGate`) lines up with snapshot *commit*
-//! visibility, plus the transaction's xid and the change's position within the transaction.
+//! visibility, plus the transaction's xid and the position of its I/U/D frame in the pgoutput
+//! transaction. An unchanged publication makes that position independent of the tracked tables.
 //!
 //! Values are pgoutput **text-mode** tuples (the `binary` option is never enabled): Postgres
 //! renders them with the same type output functions the backfill's `::text` casts use, keeping
@@ -69,7 +72,7 @@ use anyhow::{Context, Result};
 use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, ReplicationEvent, TlsConfig};
 use serde_json::{Map, Value as Json};
 
-use crate::changelog::ChangeLogWriter;
+use crate::changelog::{ChangeLogWriter, LogPosition};
 use crate::ds::{Envelope, EnvelopeHeaders};
 use crate::pgoutput::{self, Cell, Message, OldTuple, RelColumn, Tuple};
 use crate::schema::{ColumnType, SchemaFingerprint, SharedTables, TableSchema};
@@ -111,9 +114,9 @@ pub trait SchemaEvents: Send + Sync {
         txn: Option<TxnRef>,
     ) -> BoxFuture<'a, ()>;
 
-    /// `TRUNCATE` landed on these tables. There is no row copy in the engine from which to
+    /// `TRUNCATE` landed on these table names and relation OIDs. There is no row copy from which to
     /// synthesise the deletes, so every dependent is retired; the schema does not change.
-    fn on_truncate<'a>(&'a self, tables: Vec<TableRef>, txn: Option<TxnRef>) -> BoxFuture<'a, ()>;
+    fn on_truncate<'a>(&'a self, tables: Vec<(TableRef, u32)>, txn: Option<TxnRef>) -> BoxFuture<'a, ()>;
 }
 
 /// Why the engine will not let the ingestor open a replication connection right now.
@@ -156,12 +159,103 @@ impl std::fmt::Display for Refused {
 /// fresh slot at the current WAL head and every shape would miss the gap.
 pub trait EpochEvents: Send + Sync {
     /// Verify the slot before connecting, and apply the configured slot-loss policy. `Ok` = connect
-    /// now; `Err` = keep waiting (the loop backs off and asks again).
-    fn before_connect(&self) -> BoxFuture<'_, std::result::Result<(), Refused>>;
+    /// now with this source identity; `Err` = keep waiting (the loop backs off and asks again).
+    fn before_connect(&self) -> BoxFuture<'_, std::result::Result<IngestEpoch, Refused>>;
 
     /// Resolves when the engine (re)binds an epoch — an operator reset, so the answer to
     /// [`Self::before_connect`] has just changed and the backoff should be cut short.
     fn epoch_rebound(&self) -> BoxFuture<'_, ()>;
+}
+
+/// The provenance of a locally verified ingestion frontier.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IngestEpoch {
+    pub generation: u64,
+    pub timeline: u32,
+    pub system_identifier: Arc<str>,
+}
+
+/// A durable complete commit is a stronger replay boundary than a slot acknowledgement, which
+/// Postgres can lose in a crash. An attempted but incomplete append never moves this boundary.
+#[derive(Clone, Default)]
+pub(crate) struct IngestProgress {
+    complete: u64,
+    pending: Option<u64>,
+    epoch: IngestEpoch,
+}
+
+impl IngestProgress {
+    fn complete(&mut self, lsn: u64) {
+        self.complete = self.complete.max(lsn);
+        if self.pending.is_some_and(|pending| pending <= lsn) {
+            self.pending = None;
+        }
+    }
+
+    fn suppresses_data(&self, lsn: u64) -> bool {
+        // An attempted later append also proves the ingestor visited the preceding commits in
+        // order. Keep that earlier replay from breaking up a known incomplete trailing run.
+        lsn <= self.complete || self.pending.is_some_and(|pending| lsn < pending)
+    }
+
+    fn rebind(&mut self, epoch: IngestEpoch) {
+        if self.epoch != epoch {
+            *self = Self { epoch, ..Self::default() };
+        }
+    }
+}
+
+/// Recover the ingestion frontier by reading only the suffix the sequencer has not checkpointed.
+/// The checkpoint's highwater itself is recorded only after a complete transaction flush.
+pub(crate) async fn recover_ingest_progress(
+    ds: &crate::ds::DsClient,
+    mut pos: LogPosition,
+    current: u32,
+    highwater: Option<(u64, u64)>,
+    flushed: u64,
+    epoch: IngestEpoch,
+) -> Result<IngestProgress> {
+    let mut progress = IngestProgress { epoch, ..IngestProgress::default() };
+    if let Some((lsn, _)) = highwater.filter(|&(lsn, _)| lsn <= flushed) {
+        progress.complete(lsn);
+    }
+    loop {
+        let read =
+            ds.read(&pos.path(), &pos.offset, false).await.with_context(|| format!("recovering ingest at {pos}"))?;
+        for env in read.envelopes {
+            if crate::changelog::is_control(&env) && !crate::changelog::is_commit_end(&env) {
+                continue;
+            }
+            let Some(lsn) = env.headers.lsn.as_deref().and_then(|s| s.parse::<Lsn>().ok()).map(Lsn::as_u64) else {
+                continue;
+            };
+            // A real pgoutput commit came from flushed WAL. Leave impossible source positions in
+            // the change log for the sequencer to diagnose, without using them to advance the slot.
+            if env.headers.seq.is_none() || lsn <= progress.complete || lsn > flushed {
+                continue;
+            }
+            if env.headers.last == Some(true) {
+                progress.complete(lsn);
+            } else {
+                progress.pending = Some(progress.pending.map_or(lsn, |pending| pending.max(lsn)));
+            }
+        }
+        if let Some(next) = read.next_offset
+            && next != pos.offset
+        {
+            pos.offset = next;
+            if !read.up_to_date {
+                continue;
+            }
+        } else if !read.up_to_date && !read.closed {
+            anyhow::bail!("change log did not advance while recovering ingest at {pos}");
+        }
+        if pos.segment == current {
+            return Ok(progress);
+        }
+        anyhow::ensure!(read.closed, "change-log segment {pos} opened behind the current writer segment");
+        pos = LogPosition::start_of(crate::changelog::next_segment_for_reader(ds, pos.segment).await?);
+    }
 }
 
 /// Reconnect backoff bounds (ADR-0004). One second is long enough that a flapping server is not
@@ -272,7 +366,7 @@ fn sync_table() -> &'static TableRef {
 /// `tables` is the engine's **live** schema view, not a boot-time copy: schema drift swaps an entry
 /// in place and the very next decode uses it (ADR-0005).
 #[allow(clippy::too_many_arguments)]
-pub async fn run(
+pub(crate) async fn run(
     pg_url: String,
     slot: String,
     publication: String,
@@ -283,6 +377,7 @@ pub async fn run(
     last_lsn: Arc<std::sync::Mutex<String>>,
     sync_seq: Arc<AtomicI64>,
     txn_cfg: TxnBufferConfig,
+    mut progress: IngestProgress,
     shutdown: crate::shutdown::ShutdownToken,
     // Held for this task's lifetime: dropping it is what tells the shutdown "the ingestor is done".
     _party: crate::shutdown::ShutdownParty,
@@ -307,13 +402,17 @@ pub async fn run(
         }
         // The epoch gate. A refusal is never fatal — it is "not yet", and what could change the
         // answer differs per reason (see `Refused`).
-        if let Err(refused) = epoch.before_connect().await {
-            tracing::warn!("replicator: not connecting — {refused}");
-            let (base, next) = next_backoff(attempt, false);
-            backoff_wait(epoch.as_ref(), &shutdown, jitter(base, clock_nanos())).await;
-            attempt = next;
-            continue;
-        }
+        let current_epoch = match epoch.before_connect().await {
+            Ok(epoch) => epoch,
+            Err(refused) => {
+                tracing::warn!("replicator: not connecting — {refused}");
+                let (base, next) = next_backoff(attempt, false);
+                backoff_wait(epoch.as_ref(), &shutdown, jitter(base, clock_nanos())).await;
+                attempt = next;
+                continue;
+            }
+        };
+        progress.rebind(current_epoch.clone());
         let cfg = match replication_config(&pg_url, &slot, &publication) {
             Ok(c) => c,
             Err(e) => {
@@ -333,6 +432,8 @@ pub async fn run(
             &last_lsn,
             &sync_seq,
             &txn_cfg,
+            &mut progress,
+            &current_epoch,
             &shutdown,
             &mut connected,
         )
@@ -393,8 +494,7 @@ fn replication_config(pg_url: &str, slot: &str, publication: &str) -> Result<Rep
     )
     .with_port(u.port().unwrap_or(5432))
     .with_tls(TlsConfig::default())
-    // 0/0: the server streams from the slot's confirmed_flush_lsn when asked for an older
-    // position, which is exactly "resume where we left off".
+    // Replay schema callbacks from the slot's confirmed position, even if every row has landed.
     .with_start_lsn(Lsn::ZERO)
     // How often acknowledged progress is flushed to the server. Bounds the duplicate window
     // after a reconnect (the tailer de-duplicates anyway).
@@ -440,6 +540,8 @@ async fn stream_loop(
     last_lsn: &Arc<std::sync::Mutex<String>>,
     sync_seq: &Arc<AtomicI64>,
     txn_cfg: &TxnBufferConfig,
+    progress: &mut IngestProgress,
+    epoch: &IngestEpoch,
     shutdown: &crate::shutdown::ShutdownToken,
     // Set once the server has actually delivered something, so the caller can tell "the server
     // never let us in" from "we streamed and then something went wrong" when choosing the next
@@ -474,9 +576,11 @@ async fn stream_loop(
         }
     };
     let mut dec = Decoder::new(tables.clone());
+    dec.lineage = Some((epoch.system_identifier.clone(), epoch.timeline));
     // Dropped on every exit path (a replaced `Begin`, an error return, the stream ending), which is
     // what removes a spilled transaction's temporary file (ADR-0003).
     let mut txn: Option<TxnBuffer> = None;
+    let mut source_seq = 0;
     let mut initial = Some(initial);
     loop {
         // The ONE safe point for a graceful stop: between messages, never inside the `Commit` arm.
@@ -505,7 +609,9 @@ async fn stream_loop(
         *connected = true;
         let Some(ev) = ev else { return Ok(StreamEnd::Ended) };
         match ev {
-            ReplicationEvent::Begin { xid, .. } => {
+            ReplicationEvent::Begin { final_lsn, xid, .. } => {
+                dec.commit_lsn = final_lsn.as_u64();
+                source_seq = 0;
                 txn = Some(TxnBuffer::new(xid, txn_cfg.clone()));
             }
             ReplicationEvent::XLogData { data, .. } => {
@@ -524,12 +630,19 @@ async fn stream_loop(
                     continue;
                 }
                 let Some(t) = txn.as_mut() else { continue };
+                if !matches!(msg, Message::Insert { .. } | Message::Update { .. } | Message::Delete { .. }) {
+                    continue;
+                }
+                // Only I/U/D participate. Relation/type metadata can differ across connections.
+                // Number the pgoutput row frames before applying the engine's changing tracked set.
+                let seq = source_seq;
+                source_seq += 1;
                 match dec.on_change(msg) {
                     // Serialized once, here, and only the bytes are kept — the buffer spills to
                     // disk past its memory cap, so a transaction of any size stays bounded
                     // (ADR-0003). A spill-file write failure tears the connection down
                     // unacknowledged, exactly like a failed append.
-                    Decoded::Env(env) => t.push(env).context("buffering a change")?,
+                    Decoded::Env(env) => t.push(env, seq).context("buffering a change")?,
                     Decoded::Sync(n) => t.set_sync(n),
                     Decoded::None => {}
                 }
@@ -542,7 +655,18 @@ async fn stream_loop(
                 // Append the whole transaction — from memory, or from its spill file — in chunks,
                 // in order, to the CURRENT segment. `?` here is the ack-after-the-last-chunk rule:
                 // nothing below runs unless every chunk landed.
-                append_commit_chunked(log, &mut t, &commit_lsn, t0).await?;
+                let lsn = lsn.as_u64();
+                if !progress.suppresses_data(lsn) && (!t.is_empty() || progress.pending == Some(lsn)) {
+                    progress.pending = Some(lsn);
+                    if t.is_empty() {
+                        // The tracked set changed and none of the original rows are decoded
+                        // anymore. Complete the already-landed run without fabricating a row.
+                        log.append_commit(&[crate::changelog::commit_end(&commit_lsn, t.xid(), source_seq)]).await?;
+                    } else {
+                        append_commit_chunked(log, &mut t, &commit_lsn, t0).await?;
+                    }
+                    progress.complete(lsn);
+                }
                 // ...and only NOW, with every chunk on the log, is the transaction acknowledged.
                 client.update_applied_lsn(end_lsn);
                 *last_lsn.lock().unwrap() = commit_lsn;
@@ -581,7 +705,7 @@ async fn stream_loop(
 /// The buffered changes are streamed out — from memory, or from the spill file if this transaction
 /// outgrew its cap — and each is stamped with the commit LSN, the transaction's xid (the backfill
 /// snapshot's xid-visibility fence) and its position within the transaction (`seq`, the sequencer's
-/// de-duplication key, contiguous `0..n` across every chunk). Chunks are appended **in order**, each
+/// de-duplication key, preserved across every chunk). Chunks are appended **in order**, each
 /// small enough to be one durable-streams request body.
 ///
 /// The final envelope of the final chunk additionally carries the
@@ -655,7 +779,7 @@ struct RelMeta {
 /// the identity key, so the wire cannot tell us the primary key; claiming one here would make every
 /// `R` look like a primary-key change. A real PK change is caught by the reconciler's catalog read
 /// instead (see [`SchemaFingerprint`]).
-fn observed_fingerprint(replident: u8, columns: &[RelColumn]) -> SchemaFingerprint {
+fn observed_fingerprint(rel_id: u32, replident: u8, columns: &[RelColumn]) -> SchemaFingerprint {
     SchemaFingerprint {
         columns: columns
             .iter()
@@ -663,6 +787,7 @@ fn observed_fingerprint(replident: u8, columns: &[RelColumn]) -> SchemaFingerpri
             .collect(),
         replident,
         pk: None,
+        relation_oid: rel_id,
     }
 }
 
@@ -674,11 +799,20 @@ fn observed_fingerprint(replident: u8, columns: &[RelColumn]) -> SchemaFingerpri
 struct Decoder {
     tables: SharedTables,
     rels: HashMap<u32, RelMeta>,
+    commit_lsn: u64,
+    lineage: Option<(Arc<str>, u32)>,
 }
 
 impl Decoder {
     fn new(tables: SharedTables) -> Self {
-        Decoder { tables, rels: HashMap::new() }
+        Decoder { tables, rels: HashMap::new(), commit_lsn: 0, lineage: None }
+    }
+
+    fn after_admission(&self, ts: &TableSchema) -> bool {
+        ts.admission.as_ref().is_none_or(|fence| {
+            self.lineage.as_ref().is_none_or(|(system, timeline)| !fence.on_lineage(system, *timeline))
+                || self.commit_lsn >= fence.lsn
+        })
     }
 
     /// Record a relation and, if what Postgres now reports differs from the compiled schema, report
@@ -688,7 +822,7 @@ impl Decoder {
         let table = TableRef::new(&namespace, &name)
             .map_err(|e| tracing::error!("replicator: unusable relation '{namespace}.{name}': {e:#}"))
             .ok();
-        let observed = observed_fingerprint(replident, &columns);
+        let observed = observed_fingerprint(rel_id, replident, &columns);
         self.rels.insert(rel_id, RelMeta { table: table.clone(), columns: observed.column_names() });
         // Only a TRACKED table can drift into something the engine is serving wrongly. An unknown
         // relation (never introspected, or the sentinel) and a library-mode table (no compiled
@@ -699,7 +833,13 @@ impl Decoder {
         // survive the resolution (a fresh `R` arrives only after more DDL or a reconnect) and
         // silently drop — and acknowledge — every change for a table that is working again.
         if let Some(table) = table {
-            let compiled = self.tables.read().unwrap().get(&table).and_then(|ts| ts.fingerprint.clone());
+            let compiled = self
+                .tables
+                .read()
+                .unwrap()
+                .get(&table)
+                .filter(|ts| self.after_admission(ts))
+                .and_then(|ts| ts.fingerprint.clone());
             if let Some(compiled) = compiled
                 && !compiled.still_serves(&observed)
             {
@@ -716,14 +856,17 @@ impl Decoder {
     /// would log a retirement and bump the drift metric over nothing.
     async fn on_truncate(&self, rel_ids: &[u32], events: &dyn SchemaEvents, txn: Option<TxnRef>) {
         // Scoped so the (non-`Send`) read guard cannot be held across the await below.
-        let tables: Vec<TableRef> = {
+        let tables = {
             let tracked = self.tables.read().unwrap();
             rel_ids
                 .iter()
-                .filter_map(|id| self.rels.get(id))
-                .filter_map(|r| r.table.clone())
-                .filter(|t| t != sync_table() && tracked.contains_key(t))
-                .collect()
+                .filter_map(|&id| {
+                    let table = self.rels.get(&id)?.table.as_ref()?;
+                    let ts = tracked.get(table)?;
+                    (table != sync_table() && self.after_admission(ts) && ts.relation_oid().is_none_or(|oid| oid == id))
+                        .then(|| (table.clone(), id))
+                })
+                .collect::<Vec<_>>()
         };
         if !tables.is_empty() {
             events.on_truncate(tables, txn).await;
@@ -750,6 +893,12 @@ impl Decoder {
         }
         let tables = self.tables.read().unwrap();
         let Some(ts) = tables.get(table) else { return Decoded::None };
+        // Cached metadata may predate a catalog reconciliation or name the old relation during
+        // WAL replay. Re-check every row. A cached replacement starts decoding immediately when
+        // the shared view admits its OID, even if there is no second Relation message.
+        if !self.after_admission(ts) || ts.relation_oid().is_some_and(|oid| oid != rel_id) {
+            return Decoded::None;
+        }
         match build_envelope(table, ts, &rel.columns, msg) {
             Some(env) => Decoded::Env(env),
             None => Decoded::None,
@@ -921,6 +1070,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.options.as_deref(), Some(crate::pg::SESSION_OPTIONS));
+        assert_eq!(cfg.start_lsn, Lsn::ZERO, "schema events follow the slot even during data replay");
     }
     use crate::pgoutput::{Cell, Message, OldTuple};
     use crate::schema::{ColumnDef, FingerprintColumn, TableDef};
@@ -932,7 +1082,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingEvents {
         drifts: std::sync::Mutex<Vec<(TableRef, SchemaFingerprint, Option<TxnRef>)>>,
-        truncates: std::sync::Mutex<Vec<Vec<TableRef>>>,
+        truncates: std::sync::Mutex<Vec<Vec<(TableRef, u32)>>>,
         /// The shared view the "engine" resolves into: `Some(schema)` installs it, `None` drops the
         /// table (the dropped/unresolved outcome).
         tables: std::sync::Mutex<Option<SharedTables>>,
@@ -968,7 +1118,7 @@ mod tests {
             })
         }
 
-        fn on_truncate<'a>(&'a self, tables: Vec<TableRef>, _txn: Option<TxnRef>) -> BoxFuture<'a, ()> {
+        fn on_truncate<'a>(&'a self, tables: Vec<(TableRef, u32)>, _txn: Option<TxnRef>) -> BoxFuture<'a, ()> {
             Box::pin(async move {
                 self.truncates.lock().unwrap().push(tables);
             })
@@ -990,6 +1140,7 @@ mod tests {
             columns: vec![fp_col("id", 23), fp_col("tenant", 23), fp_col("name", 25)],
             replident: crate::schema::REPLICA_IDENTITY_FULL,
             pk: Some(vec!["id".into()]),
+            relation_oid: 1,
         }
     }
 
@@ -1282,6 +1433,7 @@ mod tests {
             columns: vec![fp_col("id", 23), fp_col("tenant", 23), fp_col("name", 25), fp_col("extra", 25)],
             replident: crate::schema::REPLICA_IDENTITY_FULL,
             pk: Some(vec!["id".into()]),
+            relation_oid: 1,
         };
         let mut def = users_def(Some(altered.clone()));
         def.columns.insert("extra".to_string(), ColumnDef { ty: ColumnType::Text, pg_type: None, has_default: false });
@@ -1318,6 +1470,7 @@ mod tests {
             columns: vec![fp_col("id", 23), fp_col("tenant", 23), fp_col("name", 25), fp_col("extra", 25)],
             replident: crate::schema::REPLICA_IDENTITY_FULL,
             pk: None, // as observed off the wire
+            relation_oid: 1,
         };
         let mut def = users_def(Some(altered.clone()));
         def.columns.insert("extra".to_string(), ColumnDef { ty: ColumnType::Text, pg_type: None, has_default: false });
@@ -1391,6 +1544,73 @@ mod tests {
         assert_eq!(e.type_, "public.users");
     }
 
+    #[tokio::test]
+    async fn cached_relation_metadata_follows_the_current_oid_after_replacement() {
+        let tables = shared(fingerprinted_users());
+        let ev = RecordingEvents::default();
+        let mut d = Decoder::new(tables.clone());
+        let table = TableRef::parse("users").unwrap();
+        let insert = |rel_id| Message::Insert { rel_id, new: vec![t("1"), t("7"), t("old")] };
+        d.on_relation(users_rel(1, "public"), &ev, None).await;
+        d.on_relation(users_rel(3, "public"), &ev, None).await;
+        assert_eq!(ev.drifted(), std::slice::from_ref(&table));
+        assert!(matches!(d.on_change(insert(3)), Decoded::None));
+
+        let replacement = SchemaFingerprint { relation_oid: 3, ..users_fingerprint() };
+        let replacement_digest = crate::schema::digest_hex(replacement.digest());
+        let ts = TableSchema::from_def(&table, &users_def(Some(replacement))).unwrap();
+        tables.write().unwrap().insert(table.clone(), ts);
+
+        assert!(matches!(d.on_change(insert(1)), Decoded::None));
+        assert_eq!(env_of(d.on_change(insert(3))).headers.schema, Some(replacement_digest));
+        d.on_truncate(&[1, 3], &ev, None).await;
+        assert_eq!(*ev.truncates.lock().unwrap(), [vec![(table, 3)]]);
+    }
+
+    #[tokio::test]
+    async fn live_admission_fences_the_whole_older_transaction_for_only_that_table() {
+        let tables = shared(users_in(&["other.users"]));
+        let mut d = Decoder::new(tables.clone());
+        d.lineage = Some(("test".into(), 1));
+        let ev = RecordingEvents::default();
+        let table = TableRef::parse("users").unwrap();
+        let other = TableRef::parse("other.users").unwrap();
+        let insert = |rel_id| Message::Insert { rel_id, new: vec![t("1"), t("7"), t("row")] };
+        let mut old = users_rel(1, "public");
+        if let Message::Relation { replident, .. } = &mut old {
+            *replident = b'd';
+        }
+        d.commit_lsn = 99;
+        d.on_relation(old.clone(), &ev, None).await;
+        d.on_relation(users_rel(2, "other"), &ev, None).await;
+        let mut admitted = fingerprinted_users().remove(&table).unwrap();
+        admitted.admission = Some(Arc::new(crate::schema::AdmissionBoundary {
+            lsn: 100,
+            system_identifier: "test".into(),
+            timeline_id: 1,
+        }));
+        tables.write().unwrap().insert(table.clone(), admitted);
+
+        d.on_relation(old, &ev, None).await;
+        assert!(ev.drifted().is_empty());
+        assert!(matches!(d.on_change(insert(1)), Decoded::None));
+        assert!(matches!(d.on_change(insert(2)), Decoded::Env(_)));
+        d.on_truncate(&[1, 2], &ev, None).await;
+        assert_eq!(*ev.truncates.lock().unwrap(), [vec![(other, 2)]]);
+
+        d.commit_lsn = 100;
+        d.on_relation(users_rel(1, "public"), &ev, None).await;
+        assert!(matches!(d.on_change(insert(1)), Decoded::Env(_)));
+        d.on_truncate(&[1], &ev, None).await;
+        assert_eq!(ev.truncates.lock().unwrap()[1], vec![(table.clone(), 1)]);
+
+        d.lineage = Some(("test".into(), 2));
+        d.commit_lsn = 99;
+        assert!(matches!(d.on_change(insert(1)), Decoded::Env(_)));
+        d.on_truncate(&[1], &ev, None).await;
+        assert_eq!(ev.truncates.lock().unwrap()[2], vec![(table, 1)]);
+    }
+
     /// TRUNCATE reports every truncated TRACKED table in one call; the sentinel is not one, and
     /// neither is an application table the engine does not sync (the publication is FOR ALL TABLES,
     /// so those reach the ingestor too).
@@ -1400,7 +1620,7 @@ mod tests {
         let (mut d, ev) = decoder(&tables).await;
         d.on_relation(rel_msg(9, "public", "not_tracked", &[("id", 23)]), ev.as_ref(), None).await;
         d.on_truncate(&[1, 2, 9], ev.as_ref(), None).await;
-        assert_eq!(ev.truncates.lock().unwrap().as_slice(), [vec![TableRef::parse("users").unwrap()]]);
+        assert_eq!(ev.truncates.lock().unwrap().as_slice(), [vec![(TableRef::parse("users").unwrap(), 1)]]);
 
         // A truncate that hits ONLY untracked relations reports nothing at all.
         d.on_truncate(&[2, 9], ev.as_ref(), None).await;
@@ -1411,6 +1631,42 @@ mod tests {
 #[cfg(test)]
 mod replication_progress_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn data_recovery_suppresses_complete_transactions_and_preserves_the_partial_tail() {
+        let mut landed = crate::changelog::commit_end("0/20", 2, 0);
+        landed.type_ = "public.items".into();
+        landed.key = "1".into();
+        landed.headers.operation = "insert".into();
+        let mut pending = landed.clone();
+        pending.headers.lsn = Some("0/30".into());
+        pending.headers.txid = Some("3".into());
+        pending.headers.last = None;
+        let beyond_wal = crate::changelog::commit_end("0/50", 5, 0);
+        let body = serde_json::to_string(&[landed, pending, beyond_wal]).unwrap();
+        let app = axum::Router::new()
+            .route("/changes/0", axum::routing::get(move || async { ([("stream-up-to-date", "true")], body) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ds = crate::ds::DsClient::new(format!("http://{address}"));
+        let epoch = IngestEpoch { generation: 1, timeline: 1, system_identifier: Arc::from("cluster") };
+        let mut progress =
+            recover_ingest_progress(&ds, LogPosition::start(), 0, Some((0x10, 1)), 0x40, epoch.clone()).await.unwrap();
+        server.abort();
+
+        progress.rebind(epoch.clone());
+        assert!(progress.suppresses_data(0x20), "the complete commit is already appended");
+        assert!(progress.suppresses_data(0x25), "do not interleave an earlier replay with the known partial tail");
+        assert_eq!(progress.pending, Some(0x30));
+        assert!(!progress.suppresses_data(0x30), "the partial commit still needs its tail");
+        for changed in [IngestEpoch { generation: 2, ..epoch.clone() }, IngestEpoch { timeline: 2, ..epoch }] {
+            let mut moved = progress.clone();
+            moved.rebind(changed);
+            assert!(!moved.suppresses_data(0x20), "old source history cannot suppress new data");
+            assert!(moved.pending.is_none());
+        }
+    }
 
     #[test]
     fn keepalive_advances_the_slot_between_transactions() {

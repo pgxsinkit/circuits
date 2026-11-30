@@ -73,8 +73,8 @@ pub struct FingerprintColumn {
     pub typmod: i32,
 }
 
-/// What Postgres says a table looks like *right now*: live columns in `attnum` order, the
-/// relation's replica identity, and its primary key. Compared against the compiled copy on every
+/// What Postgres says a table looks like *right now*: its relation OID, live columns in `attnum`
+/// order, replica identity, and primary key. Compared against the compiled copy on every
 /// `Relation` message and on the reconciler's tick; a difference is schema drift and retires the
 /// table's dependents.
 ///
@@ -97,6 +97,8 @@ pub struct SchemaFingerprint {
     /// know them — see the type docs.
     #[serde(default)]
     pub pk: Option<Vec<String>>,
+    /// `pg_class.oid` or the pgoutput relation ID.
+    pub relation_oid: u32,
 }
 
 /// Render `relreplident` as the one-character string Postgres spells it with, so a durable audit
@@ -121,7 +123,10 @@ impl SchemaFingerprint {
     ///
     /// The primary key is compared only when both sides know it (see the type docs).
     pub fn still_serves(&self, observed: &SchemaFingerprint) -> bool {
-        self.columns == observed.columns && observed.replident == REPLICA_IDENTITY_FULL && self.pk_matches(observed)
+        self.relation_oid == observed.relation_oid
+            && self.columns == observed.columns
+            && observed.replident == REPLICA_IDENTITY_FULL
+            && self.pk_matches(observed)
     }
 
     /// The primary keys agree, or one of the two sides does not know its own.
@@ -144,19 +149,12 @@ impl SchemaFingerprint {
     /// replaced. Determinism is the whole property: the struct's field order and the `Vec`'s column
     /// order fix the bytes, so two processes that introspected the same table compute the same digest.
     ///
-    /// It is a fence, not a security boundary — a collision would let a pre-drift envelope be decoded
-    /// as current, which fails loudly rather than silently (the decode is strict), so 64 bits with no
-    /// cryptographic strength is the right trade.
-    ///
-    /// **Changing the encoding — this function, the JSON form, or [`SchemaFingerprint`]'s fields —
-    /// changes every stored digest**, so every envelope already on the change log would read as
-    /// pre-drift and be skipped. An upgrade that does that needs an epoch reset (ADR-0010).
+    /// Changing the JSON encoding or the fingerprint fields changes stored digests. An upgrade
+    /// that changes this durable format requires an epoch reset (ADR-0010).
     pub fn digest(&self) -> u64 {
-        // Never fails: every field is a plain scalar/`Vec`/`Option` (`replident` serialises as a
-        // one-character string). An encoder error would mean the type changed, and a digest of
-        // nothing would compare equal across DIFFERENT schemas — so fall back to a value no
-        // fingerprint can produce rather than to 0.
-        let Ok(bytes) = serde_json::to_vec(self) else { return u64::MAX };
+        // Serializing these scalar fields and lists cannot fail. If that changes, an error must
+        // surface instead of making unrelated schemas produce the same digest.
+        let bytes = serde_json::to_vec(self).expect("serializing a schema fingerprint");
         fnv1a64(&bytes)
     }
 }
@@ -229,6 +227,9 @@ pub fn describe_drift(compiled: &SchemaFingerprint, observed: &SchemaFingerprint
             compiled.column_names().join(","),
             observed.column_names().join(",")
         ));
+    }
+    if compiled.relation_oid != observed.relation_oid {
+        out.push(format!("relation OID changed ({} -> {})", compiled.relation_oid, observed.relation_oid));
     }
     if let (Some(before), Some(after)) = (&compiled.pk, &observed.pk)
         && before != after
@@ -333,6 +334,24 @@ pub struct TableSchema {
     /// it against the schema it is about to decode with. `None` in library mode — there is no
     /// fingerprint and no drift, so there is nothing to fence.
     pub schema_digest: Option<u64>,
+    /// Ignore pgoutput transactions before this WAL position for a table admitted at runtime.
+    /// Every earlier write was settled under the admission lock before the table became usable.
+    pub(crate) admission: Option<Arc<AdmissionBoundary>>,
+}
+
+/// A cutoff belongs to the physical WAL it was sampled from. Its numeric LSN alone has no
+/// meaning after connecting to a different cluster or timeline fork.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AdmissionBoundary {
+    pub lsn: u64,
+    pub system_identifier: String,
+    pub timeline_id: u32,
+}
+
+impl AdmissionBoundary {
+    pub fn on_lineage(&self, system_identifier: &str, timeline_id: u32) -> bool {
+        self.system_identifier == system_identifier && self.timeline_id == timeline_id
+    }
 }
 
 /// Separator joining composite-key column values into the durable-stream `key` string. Chosen to not
@@ -379,6 +398,10 @@ pub fn join_key_components<I: IntoIterator<Item = S>, S: AsRef<str>>(parts: I) -
 }
 
 impl TableSchema {
+    pub fn relation_oid(&self) -> Option<u32> {
+        self.fingerprint.as_ref().map(|f| f.relation_oid)
+    }
+
     pub fn from_def(table: &TableRef, def: &TableDef) -> Result<Self> {
         let columns: Vec<(String, ColumnType)> = def.columns.iter().map(|(c, d)| (c.clone(), d.ty)).collect();
         let pg_types: Vec<Option<String>> = def.columns.values().map(|d| d.pg_type.clone()).collect();
@@ -406,6 +429,7 @@ impl TableSchema {
             has_defaults,
             schema_digest: def.fingerprint.as_ref().map(SchemaFingerprint::digest),
             fingerprint: def.fingerprint.clone(),
+            admission: None,
         })
     }
 
@@ -562,12 +586,12 @@ mod tests {
 
     /// A catalog-read fingerprint: it knows its primary key.
     fn fp(columns: Vec<FingerprintColumn>) -> SchemaFingerprint {
-        SchemaFingerprint { columns, replident: REPLICA_IDENTITY_FULL, pk: Some(vec!["id".into()]) }
+        SchemaFingerprint { columns, replident: REPLICA_IDENTITY_FULL, pk: Some(vec!["id".into()]), relation_oid: 42 }
     }
 
     /// A wire (`Relation`-derived) fingerprint: it does not.
     fn wire(columns: Vec<FingerprintColumn>) -> SchemaFingerprint {
-        SchemaFingerprint { columns, replident: REPLICA_IDENTITY_FULL, pk: None }
+        SchemaFingerprint { columns, replident: REPLICA_IDENTITY_FULL, pk: None, relation_oid: 42 }
     }
 
     fn base() -> SchemaFingerprint {
@@ -578,6 +602,14 @@ mod tests {
     fn identical_fingerprints_are_not_drift() {
         assert!(base().still_serves(&base()));
         assert!(describe_drift(&base(), &base()).is_empty());
+    }
+
+    #[test]
+    fn a_relation_oid_change_is_drift_and_changes_the_schema_digest() {
+        let replacement = SchemaFingerprint { relation_oid: 43, ..base() };
+        assert!(!base().still_serves(&replacement));
+        assert_eq!(describe_drift(&base(), &replacement), ["relation OID changed (42 -> 43)"]);
+        assert_ne!(base().digest(), replacement.digest());
     }
 
     #[test]
@@ -630,6 +662,7 @@ mod tests {
             columns: cols.clone(),
             replident: REPLICA_IDENTITY_FULL,
             pk: Some(vec!["name".into()]),
+            relation_oid: base().relation_oid,
         };
         assert!(!base().still_serves(&repk));
         assert_eq!(describe_drift(&base(), &repk), ["primary key changed (id -> name)"]);
@@ -641,7 +674,7 @@ mod tests {
 
     #[test]
     fn a_replica_identity_regression_is_drift() {
-        let observed = SchemaFingerprint { columns: base().columns, replident: b'd', pk: base().pk };
+        let observed = SchemaFingerprint { replident: b'd', ..base() };
         assert!(!base().still_serves(&observed));
         assert_eq!(describe_drift(&base(), &observed), ["replica identity 'd' (expected 'f' = FULL)"]);
     }
@@ -703,24 +736,22 @@ mod tests {
 
     /// **The digest is a durable format.** It is stamped onto every change-log envelope, and an
     /// envelope whose stamp does not match the schema the sequencer holds is treated as pre-drift and
-    /// SKIPPED (ADR-0010) — so changing the encoding (this value, the JSON form, or the struct's
-    /// fields) makes every envelope already on the log unreadable-and-skipped. An upgrade that does
-    /// that needs an epoch reset. Hence the pin.
+    /// SKIPPED (ADR-0010).
     #[test]
     fn the_fingerprint_digest_is_pinned_to_an_exact_value() {
-        assert_eq!(base().digest(), 0x204b_32de_951b_413d);
-        assert_eq!(digest_hex(base().digest()), "204b32de951b413d");
-        assert_eq!(digest_from_hex("204b32de951b413d"), Some(base().digest()));
+        assert_eq!(base().digest(), 0xee54_7499_8da6_7df4);
+        assert_eq!(digest_hex(base().digest()), "ee5474998da67df4");
+        assert_eq!(digest_from_hex("ee5474998da67df4"), Some(base().digest()));
 
-        // Deterministic across constructions, and different for a fingerprint that differs in any
-        // field the drift compare looks at.
+        // Deterministic across constructions, and different for every change to the schema fields.
         assert_eq!(base().digest(), base().digest());
         let added = fp(vec![col("id", 23, -1), col("name", 25, -1), col("extra", 25, -1)]);
         let retyped = fp(vec![col("id", 23, -1), col("name", 1043, 14)]);
         let reordered = fp(vec![col("name", 25, -1), col("id", 23, -1)]);
         let repk = SchemaFingerprint { pk: Some(vec!["name".into()]), ..base() };
         let reident = SchemaFingerprint { replident: b'd', ..base() };
-        let mut digests = [base(), added, retyped, reordered, repk, reident]
+        let replaced = SchemaFingerprint { relation_oid: 43, ..base() };
+        let mut digests = [base(), added, retyped, reordered, repk, reident, replaced]
             .iter()
             .map(SchemaFingerprint::digest)
             .collect::<Vec<_>>();
@@ -739,11 +770,11 @@ mod tests {
         assert_eq!(digest_from_hex(""), None);
         assert_eq!(digest_from_hex("not-a-digest"), None);
         assert_eq!(digest_from_hex("0x5b4fbe71a1f49a9f"), None);
-        assert_eq!(digest_from_hex("204b32de951b41"), None, "truncated");
-        assert_eq!(digest_from_hex("+204b32de951b413d"), None, "signed");
-        assert_eq!(digest_from_hex("204B32DE951B413D"), None, "uppercase is not what digest_hex writes");
-        assert_eq!(digest_from_hex(" 204b32de951b413d"), None, "padded");
-        assert_eq!(digest_from_hex("0204b32de951b413d"), None, "17 characters");
+        assert_eq!(digest_from_hex("ee5474998da67d"), None, "truncated");
+        assert_eq!(digest_from_hex("+ee5474998da67df4"), None, "signed");
+        assert_eq!(digest_from_hex("EE5474998DA67DF4"), None, "uppercase is not what digest_hex writes");
+        assert_eq!(digest_from_hex(" ee5474998da67df4"), None, "padded");
+        assert_eq!(digest_from_hex("0ee5474998da67df4"), None, "17 characters");
         // …and the full u64 range round-trips, including the top bit (a 16-hex-char stamp).
         for d in [0u64, 1, u64::MAX, 0x8000_0000_0000_0000] {
             assert_eq!(digest_from_hex(&digest_hex(d)), Some(d));
@@ -757,6 +788,7 @@ mod tests {
         let json = serde_json::to_value(base()).unwrap();
         assert_eq!(json["replident"], "f");
         assert_eq!(json["pk"], serde_json::json!(["id"]));
+        assert_eq!(json["relation_oid"], 42);
         assert_eq!(serde_json::from_value::<SchemaFingerprint>(json).unwrap(), base());
     }
 }

@@ -25,7 +25,7 @@ This assessment uses the entries' recorded evidence, with source spot checks for
 | 0011             | Resolved for plain Postgres shapes         | Durable delivery frontiers and original seed/registration coverage passed real restart, full engine and protocol qualification. Other output modes remain in 0034.                                                             |
 | 0010             | Conditional medium client liveness         | The harness uses this client; production pgxsinkit's separate reader already recovers. Lease renewal rebinds changed handles; zero leases and false terminal responses still need executed qualification.                      |
 | 0001             | Resolved                                   | Both native creation routes now emit bounded structured refusal diagnostics, including validation and extraction, with response semantics retained and full validation green. The earlier pool-warning work was already fixed. |
-| 0005             | Medium deployment constraint               | New/re-created tables require restart; choose automatic discovery or explicit reload only when the migration/restart contract requires it.                                                                                     |
+| 0005             | Reproduced on PostgreSQL 19                | Restart after wildcard expansion duplicated a change on an existing shape. A same-schema replacement also kept the previous shape alive. See the entry for the replay and admission fixes.                                     |
 | 0007             | Resolved                                   | Real-binary tests cover both boot-fatal configurations and counts drift/restart/re-seed, including seed-covered TRUNCATE replay and subsequent live delivery; full validation passed.                                          |
 | 0009             | Low to medium operational                  | Some misconfiguration retries indefinitely, but readiness and logs expose it. Error classification or retry-budget changes need a chosen contract.                                                                             |
 | 0015             | Low operational; bounded cleanup candidate | Two accepted settings promise effects they do not have; current source still parses/logs them.                                                                                                                                 |
@@ -44,9 +44,9 @@ Seven entries concern potential data correctness or crash-recovery risks: **0019
 This includes conservative fork-pin retention and defense-in-depth/optional-topology leads,
 not seven established data-loss bugs; their individual triggers still govern qualification.
 
-Three other entries record correctness or liveness limitations: **0005** (table discovery needs
-restart), **0006** (redundant retirement/resync after TRUNCATE replay) and **0010** (client
-terminal-read recovery gaps). They are not recorded as durable-data corruption. The fresh 0007
+Two other entries record correctness or liveness limitations: **0006** (redundant
+retirement/resync after TRUNCATE replay) and **0010** (client terminal-read recovery gaps).
+They are not recorded as durable-data corruption. The fresh 0007
 fixture observed 0006's premature replacement retirement; 0010's narrowed gaps remain
 source-derived without a fresh client-level semantic red. **0007** qualifies existing safety
 mechanisms rather than identifying another corruption defect.
@@ -75,7 +75,7 @@ the remaining local surface; parked leads need evidence before they become defec
 - [0002 — The harness client retries a dead subscription's renewal at its floor cadence, logging a non-JSON body](0002-harness-client-renewal-retry-storm.md) — candidate
 - [0003 — The log server image's default arguments do not start it](0003-log-server-image-default-arguments-do-not-start.md) — candidate
 - [0004 — The boot-errors test raced the engine's first retry warning](0004-boot-errors-test-raced-the-first-retry-warning.md) — resolved
-- [0005 — The reconciler does not pick up new or re-created tables without a restart](0005-reconciler-does-not-pick-up-new-tables.md) — parked pending replay-safe table admission
+- [0005 — The reconciler does not pick up new or re-created tables without a restart](0005-reconciler-does-not-pick-up-new-tables.md) — resolved through replay-safe discovery and explicit reload
 - [0006 — A TRUNCATE replayed after a crash re-retires the table's shapes](0006-truncate-replay-window-re-retires-shapes.md) — candidate
 - [0007 — Three refusal paths have no end-to-end lane](0007-three-refusal-paths-have-no-end-to-end-lane.md) — resolved
 - [0008 — `CIRCUITS_DS_URL` is not validated at resolve](0008-ds-url-not-validated-and-prometheus-port-ignored.md) — candidate

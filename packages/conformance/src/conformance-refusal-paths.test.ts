@@ -318,6 +318,40 @@ async function withReplicaCluster<T>(body: (url: string) => Promise<T>): Promise
 }
 
 describe("process refusal and counts recovery paths", () => {
+  it("rebuilds counts for a same-schema replacement without disturbing another table", async () => {
+    await withFixture(adminUrl(), async (f) => {
+      const env = { CIRCUITS_DBSP_COUNTS: "items:cohort" };
+      const engine = f.spawn(env);
+      const url = await engine.waitForListening();
+      const old = await create(url, "aggregate", { table: "items", fn: "count" });
+      const other = await create(url, "shapes", { table: "other" });
+      await assertCounts(url, old, 1);
+
+      const xid = await trigger(
+        f.pgUrl,
+        `
+        DROP TABLE items;
+        CREATE TABLE items (id integer PRIMARY KEY, cohort integer NOT NULL);
+        ALTER TABLE items REPLICA IDENTITY FULL;
+        INSERT INTO items VALUES (10, 20), (11, 20);
+      `,
+      );
+      await expectRebuild(engine);
+      expect(engine.stderr()).toContain("relation OID changed");
+
+      const restarted = f.spawn(env);
+      const recoveredUrl = await restarted.waitForListening();
+      await waitFor(async () => (await changes(f.dsUrl)).some((e) => e.headers.txid === xid), "replacement xid replay");
+      expect((await fetch(`${recoveredUrl}/shapes/${old.shapeId}`)).status).toBe(404);
+      expect((await fetch(`${recoveredUrl}/shapes/${other.shapeId}`)).status).toBe(200);
+      const recovered = await create(recoveredUrl, "aggregate", { table: "items", fn: "count" });
+      await assertCounts(recoveredUrl, recovered, 2);
+      await withPg(f.pgUrl, async (c) => await c.query("INSERT INTO items VALUES (12, 20)"));
+      await assertCounts(recoveredUrl, recovered, 3);
+      expect(restarted.proc.exitCode).toBeNull();
+    });
+  }, 120000);
+
   it("rebuilds counts after ADD COLUMN, replays the triggering transaction, and restores unrelated shapes", async () => {
     await withFixture(adminUrl(), async (f) => {
       const env = { CIRCUITS_DBSP_COUNTS: "items:cohort" };

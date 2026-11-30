@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -30,6 +31,7 @@ struct FakeDs {
     present: Arc<Mutex<HashSet<String>>>,
     closed: Arc<Mutex<HashSet<String>>>,
     appended: Arc<Mutex<Vec<(String, String)>>>,
+    lose_close_response: Arc<AtomicBool>,
 }
 
 impl FakeDs {
@@ -58,10 +60,15 @@ async fn ds_handler(State(ds): State<FakeDs>, req: Request) -> Response {
             if !ds.present.lock().unwrap().contains(&path) {
                 return StatusCode::NOT_FOUND.into_response();
             }
+            let tail = if ds.appended.lock().unwrap().iter().any(|(appended, _)| appended == &path) {
+                "0000000000000000_0000000000000100"
+            } else {
+                "0000000000000000_0000000000000000"
+            };
             if ds.closed.lock().unwrap().contains(&path) {
-                return ([("stream-next-offset", "tip"), ("stream-closed", "true")]).into_response();
+                return ([("stream-next-offset", tail), ("stream-closed", "true")]).into_response();
             }
-            ([("stream-next-offset", "tip")]).into_response()
+            ([("stream-next-offset", tail)]).into_response()
         }
         Method::POST => {
             if !ds.present.lock().unwrap().contains(&path) {
@@ -74,6 +81,9 @@ async fn ds_handler(State(ds): State<FakeDs>, req: Request) -> Response {
             // `Stream-Closed: true` with no body is a close, not an append.
             if req.headers().get("stream-closed").is_some() {
                 ds.closed.lock().unwrap().insert(path);
+                if ds.lose_close_response.swap(false, Ordering::Relaxed) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 return StatusCode::NO_CONTENT.into_response();
             }
             ds.appended.lock().unwrap().push((path, "append".to_string()));
@@ -250,9 +260,30 @@ async fn an_empty_segment_is_never_rotated() {
     assert!(should_rotate(writer.config(), 1, std::time::Duration::ZERO));
     // ...but nothing has been appended, so there is nothing to release.
     writer.maybe_rotate().await;
-    writer.force_rotate().await;
+    assert_eq!(writer.force_rotate().await.unwrap(), LogPosition::start());
     assert_eq!(writer.state().current(), 0);
     assert!(!state.present.lock().unwrap().contains(&segment_path(1)));
+}
+
+#[tokio::test]
+async fn an_epoch_reset_retries_a_lost_close_response_at_the_verified_empty_successor() {
+    let (ds, state) = fake_ds_with(FakeDs::rotated_through(0)).await;
+    let rotations = Arc::new(Mutex::new(Vec::new()));
+    let seen = rotations.clone();
+    let writer = ChangeLogWriter::new(
+        ds,
+        Arc::new(ChangesState::default()),
+        ChangeLogConfig::default(),
+        Arc::new(move |segment, _| seen.lock().unwrap().push(segment)),
+    );
+    // The storage HEAD must detect data appended by the previous process.
+    state.appended.lock().unwrap().push((segment_path(0), "old epoch".to_string()));
+    state.lose_close_response.store(true, Ordering::Relaxed);
+    assert!(writer.force_rotate().await.is_err(), "rebind must wait for a verified empty segment");
+    assert_eq!(writer.state().current(), 0);
+    assert!(state.closed.lock().unwrap().contains(&segment_path(0)));
+    assert_eq!(writer.force_rotate().await.unwrap(), LogPosition::start_of(1));
+    assert_eq!(*rotations.lock().unwrap(), vec![1]);
 }
 
 /// The deletion floor is the checkpoint that is DURABLE, not the one the sequencer holds in memory

@@ -54,9 +54,8 @@
 //! the schema when the table was parked, even if the catalog turned out to be unchanged — that
 //! install is what un-parks it.
 //!
-//! What is deliberately NOT a runtime concern: a publication that cannot deliver whole rows. A
-//! per-table column list is refused at boot and generated-column publishing is folded into the
-//! fingerprint (`pg::inspect_publication`), so the wire and the catalog agree by construction.
+//! Boot checks that the publication covers each tracked table. A replacement has its own OID, so
+//! resolution verifies that it can deliver whole rows before admitting it under the same name.
 
 use super::*;
 
@@ -167,7 +166,7 @@ impl Resolving {
 pub struct ResolveLock(#[allow(dead_code)] ResolveGuard);
 
 /// Holds one table's resolve lock, and marks it active for the create gate, until dropped.
-struct ResolveGuard {
+pub(super) struct ResolveGuard {
     resolving: Arc<Resolving>,
     table: TableRef,
     _permit: tokio::sync::OwnedMutexGuard<()>,
@@ -207,14 +206,18 @@ impl crate::replication::SchemaEvents for Engine {
         })
     }
 
-    fn on_truncate<'a>(&'a self, tables: Vec<TableRef>, txn: Option<TxnRef>) -> crate::replication::BoxFuture<'a, ()> {
+    fn on_truncate<'a>(
+        &'a self,
+        tables: Vec<(TableRef, u32)>,
+        txn: Option<TxnRef>,
+    ) -> crate::replication::BoxFuture<'a, ()> {
         Box::pin(async move { self.handle_truncate(tables, txn).await })
     }
 }
 
 impl Engine {
     /// Take (waiting if necessary) the per-table resolve lock.
-    async fn begin_resolve(&self, table: &TableRef) -> ResolveGuard {
+    pub(super) async fn begin_resolve(&self, table: &TableRef) -> ResolveGuard {
         let lock = self
             .resolving
             .locks
@@ -240,7 +243,10 @@ impl Engine {
 
         let (compiled_before, was_unresolved) = {
             let st = self.state.lock().await;
-            (st.tables.get(table).and_then(|ts| ts.fingerprint.clone()), st.unresolved.contains(table))
+            // A notification from the staged decoder can outlive a failed live admission. Only
+            // the explicit reload may start serving an untracked table.
+            let Some(current) = st.tables.get(table) else { return };
+            (current.fingerprint.clone(), st.unresolved.contains(table))
         };
 
         // Postgres is the authority on what the table is now.
@@ -248,7 +254,7 @@ impl Engine {
             Ok(c) => c,
             Err(e) => return self.unresolved(table, &format!("postgres unreachable: {e:#}")).await,
         };
-        let mut def = match crate::pg::introspect_opt(&client, table).await {
+        let mut def = match crate::pg::introspect_opt(&*client, table).await {
             Ok(Some(def)) => def,
             Ok(None) => return self.handle_dropped_table(table).await,
             Err(e) => return self.unresolved(table, &format!("re-introspection failed: {e:#}")).await,
@@ -272,7 +278,7 @@ impl Engine {
             }
             tracing::warn!("restored REPLICA IDENTITY FULL on {table}");
             identity_restored = true;
-            match crate::pg::introspect_opt(&client, table).await {
+            match crate::pg::introspect_opt(&*client, table).await {
                 Ok(Some(fresh)) => def = fresh,
                 Ok(None) => return self.handle_dropped_table(table).await,
                 Err(e) => {
@@ -303,6 +309,7 @@ impl Engine {
             // One side has no fingerprint to compare: assume it moved rather than assume it didn't.
             _ => true,
         };
+        let relation_replaced = compiled_before.as_ref().map(|fp| fp.relation_oid) != ts.relation_oid();
         let resolved_something = catalog_changed || identity_restored;
         if resolved_something {
             // Name what moved, before the retirements, so the log reads cause then effect. Prefer
@@ -338,7 +345,22 @@ impl Engine {
         // install is what clears `unresolved` and puts the table back in the decode view, and a
         // parked table whose catalog turns out to be unchanged (a transient Postgres failure, or an
         // identity someone else restored) would otherwise stay parked forever.
-        if resolved_something || was_unresolved {
+        if relation_replaced {
+            match self.install_published_replacement(&url, table, &ts).await {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    tracing::warn!(
+                        "replacement for {table} is untracked ({why}); use POST /tables/reload after fixing coverage"
+                    );
+                    self.swap_table_schema(table, None).await;
+                    return;
+                }
+                Err(error) => {
+                    self.mark_unresolved(table, &format!("could not verify replacement publication: {error:#}")).await;
+                    return;
+                }
+            }
+        } else if resolved_something || was_unresolved {
             self.swap_table_schema(table, Some(ts.clone())).await;
         }
         if resolved_something {
@@ -351,6 +373,7 @@ impl Engine {
             // generated-column publishing into the fingerprint. Say so loudly rather than park the
             // table — the engine has no better catalog to consult.
             if let (Some(wire), Some(fresh)) = (observed.wire_fingerprint(), ts.fingerprint.as_ref())
+                && fresh.relation_oid == wire.relation_oid
                 && !fresh.still_serves(wire)
             {
                 tracing::error!(
@@ -362,8 +385,41 @@ impl Engine {
             // The circuit tier cannot be rebuilt at runtime — see the module docs. Only when
             // something actually changed, and only when the boot seed does not already reflect the
             // triggering transaction.
-            self.exit_if_circuit_served(table, "schema drift", txn).await;
+            // A Relation message can come from an earlier transaction than the replacement that
+            // the catalog observes. Its visibility in the boot seed cannot vouch for that new OID.
+            self.exit_if_circuit_served(table, "schema drift", if relation_replaced { None } else { txn }).await;
         }
+    }
+
+    /// `Some(reason)` identifies a publication that cannot serve the replacement. Query failures
+    /// and concurrent catalog changes instead return an error so resolution can retry.
+    async fn install_published_replacement(
+        &self,
+        url: &str,
+        table: &TableRef,
+        ts: &TableSchema,
+    ) -> Result<Option<String>> {
+        let binding = self.epoch_binding().context("missing Postgres epoch binding")?;
+        let publication = format!("{}_pub", binding.slot);
+        // The resolve guard still excludes another swap for this name. The bounded SHARE lock
+        // settles earlier writers and protects the OID while coverage is checked. Retirement I/O
+        // has finished by this point and the lock is released after the in-memory swap.
+        let mut client = crate::pg::connect(url).await?;
+        let tx = client.transaction().await.context("begin replacement publication check")?;
+        super::table_admission::lock_writes(&tx, table).await?;
+        let tables = std::slice::from_ref(table);
+        let current = crate::pg::fingerprints(&tx, tables).await?;
+        anyhow::ensure!(current.get(table) == ts.fingerprint.as_ref(), "table '{table}' changed during replacement");
+        let info = match crate::pg::inspect_publication(&tx, &publication, tables).await {
+            Ok(info) => info,
+            Err(error) if error.is::<tokio_postgres::Error>() => return Err(error),
+            Err(error) => return Ok(Some(format!("{error:#}"))),
+        };
+        if info.publish_generated != crate::pg::publish_generated() {
+            return Ok(Some(format!("publication '{publication}' changed generated-column policy")));
+        }
+        self.swap_table_schema(table, Some(ts.clone())).await;
+        Ok(None)
     }
 
     /// `TRUNCATE`: the schema is unchanged, but every shape, aggregate and subquery node over the
@@ -373,11 +429,16 @@ impl Engine {
     /// A counts pipeline over the table is in the same position and cannot be reseeded at runtime,
     /// so a truncate of a circuit-served table restarts the process — unless the boot seed already
     /// reflects the truncating transaction, which is exactly the replay case.
-    pub(crate) async fn handle_truncate(&self, tables: Vec<TableRef>, txn: Option<TxnRef>) {
-        for table in tables {
+    pub(crate) async fn handle_truncate(&self, tables: Vec<(TableRef, u32)>, txn: Option<TxnRef>) {
+        for (table, relation_oid) in tables {
             // Same lock as a drift resolution: a create must not register between the enumeration
             // and the retirements.
             let _guard = self.begin_resolve(&table).await;
+            // A reconciler may have swapped the relation while this truncate waited for the lock.
+            let current_oid = self.tables_shared.read().unwrap().get(&table).and_then(TableSchema::relation_oid);
+            if current_oid != Some(relation_oid) {
+                continue;
+            }
             tracing::warn!("TRUNCATE on {table}: retiring every dependent shape");
             self.retire_dependents(&table, "TRUNCATE").await;
             self.exit_if_circuit_served(&table, "TRUNCATE", txn).await;
@@ -386,25 +447,43 @@ impl Engine {
 
     /// The table no longer exists in Postgres. Retire its dependents and forget it everywhere; do
     /// NOT exit — a dropped table is a deliberate act, and the other tables keep working. A table
-    /// re-created later is not picked up again until the engine restarts.
+    /// re-created later can be admitted by an explicit table reload.
     async fn handle_dropped_table(&self, table: &TableRef) {
         tracing::error!(
             "table {table} no longer exists in postgres: retiring every dependent shape and untracking it. \
-             A table re-created under the same name is not synced again until the engine restarts."
+             A table re-created under the same name can be admitted with POST /tables/reload."
         );
         self.retire_dependents(table, "table dropped").await;
         self.swap_table_schema(table, None).await;
+    }
+
+    /// Explicit reload observed that this relation was dropped or replaced. Forget the old
+    /// relation and its shapes so a replacement must pass live admission against its own schema
+    /// and publication. A concurrent drift resolution may have already retired it.
+    pub(super) async fn forget_replaced_table(&self, table: &TableRef, retired_oid: u32) {
+        let _guard = self.begin_resolve(table).await;
+        if self.state.lock().await.tables.get(table).and_then(TableSchema::relation_oid) == Some(retired_oid) {
+            self.retire_dependents(table, "table dropped or replaced").await;
+            self.swap_table_schema(table, None).await;
+        }
     }
 
     /// Mark a table unresolved: its drift is real but could not be settled. Retire its dependents
     /// (they are wrong either way), take it out of the decode view so nothing is served or decoded
     /// on a schema the engine cannot vouch for, and start (once) a retry task.
     async fn unresolved(&self, table: &TableRef, why: &str) {
+        self.retire_dependents(table, "unresolved schema").await;
+        self.mark_unresolved(table, why).await;
+    }
+
+    async fn mark_unresolved(&self, table: &TableRef, why: &str) {
         tracing::error!(
             "schema of {table} is UNRESOLVED ({why}): its dependent shapes are retired, its changes are \
              dropped, and creates on it are refused until a retry succeeds"
         );
-        self.retire_dependents(table, "unresolved schema").await;
+        if !self.clear_tracking_before_omission(table).await {
+            return;
+        }
         {
             let mut st = self.state.lock().await;
             st.unresolved.insert(table.clone());
@@ -524,31 +603,67 @@ impl Engine {
     /// the ingestor/sequencer's shared view, the engine's own registry and the subquery registry's
     /// copy — and drop the sequencer's executor for it, which is keyed by the old schema. Installing
     /// a schema also clears any unresolved state: this IS the resolution.
-    async fn swap_table_schema(&self, table: &TableRef, ts: Option<TableSchema>) {
+    pub(super) async fn swap_table_schema(&self, table: &TableRef, mut ts: Option<TableSchema>) {
+        if ts.is_none() && !self.clear_tracking_before_omission(table).await {
+            return;
+        }
         let mut st = self.state.lock().await;
+        let mut reg = self.subqueries.lock().await;
+        let existing = st.tables.get(table);
+        let previous_oid = existing.and_then(TableSchema::relation_oid);
+        if let Some(ts) = ts.as_mut()
+            && let Some(existing) = existing
+        {
+            ts.admission = existing.admission.clone();
+        }
+        let reset = existing.is_some();
+        let mut shared = self.tables_shared.write().unwrap();
         st.unresolved.remove(table);
         match &ts {
             Some(ts) => {
                 st.tables.insert(table.clone(), ts.clone());
-                self.tables_shared.write().unwrap().insert(table.clone(), ts.clone());
+                shared.insert(table.clone(), ts.clone());
+                // A new OID was admitted under the writer lock. A same-OID unpark can still
+                // have omitted invisible writes: leave its witness cleared until a later boot
+                // settles that relation again.
+                if let Some(oid) = ts.relation_oid()
+                    && Some(oid) != previous_oid
+                {
+                    self.catalog_tx
+                        .send(CatalogEvent::TableTrackingChanged { table: table.clone(), relation_oid: Some(oid) });
+                }
             }
             None => {
                 st.tables.remove(table);
-                self.tables_shared.write().unwrap().remove(table);
+                shared.remove(table);
             }
         }
-        let snapshot = st.tables.clone();
-        if let Some(seq) = st.sequencer.as_ref() {
+        reg.set_schemas(Arc::new(st.tables.clone()));
+        if reset && let Some(seq) = st.sequencer.as_ref() {
             let _ = seq.cmd_tx.send(SequencerCmd::ResetTable { table: table.clone() });
         }
-        drop(st);
-        self.subqueries.lock().await.set_schemas(Arc::new(snapshot));
+    }
+
+    /// No runtime path may omit a table's WAL while durable state can still vouch that the
+    /// previous decoder tracked it. The resolve guard keeps the table unchanged during the wait.
+    async fn clear_tracking_before_omission(&self, table: &TableRef) -> bool {
+        if !self.tables_shared.read().unwrap().get(table).is_some_and(|ts| ts.relation_oid().is_some()) {
+            return true;
+        }
+        let durable = self
+            .catalog_tx
+            .send_durable(CatalogEvent::TableTrackingChanged { table: table.clone(), relation_oid: None });
+        tokio::select! {
+            biased;
+            _ = self.shutdown.wait() => false,
+            _ = durable => true,
+        }
     }
 
     /// Restart the process when the affected table has a counts pipeline whose seed does not already
     /// reflect the triggering transaction. Called only after the retirements and the catalog events
     /// have landed. See the module docs for why the xid gate is what makes this replay-safe.
-    async fn exit_if_circuit_served(&self, table: &TableRef, why: &str, txn: Option<TxnRef>) {
+    pub(super) async fn exit_if_circuit_served(&self, table: &TableRef, why: &str, txn: Option<TxnRef>) {
         let circuit_served =
             self.arrangements.lock().unwrap().as_ref().is_some_and(|arr| arr.counts_group_cols(table).is_some());
         if !circuit_served {
@@ -630,7 +745,7 @@ impl Engine {
                 return;
             }
         };
-        let live = match crate::pg::fingerprints(&client, &tables).await {
+        let live = match crate::pg::fingerprints(&*client, &tables).await {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!("schema reconciler: fingerprint query failed: {e:#}");

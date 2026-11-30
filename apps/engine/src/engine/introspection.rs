@@ -628,7 +628,7 @@ pub(crate) fn dump_family_json(ts: &TableSchema, router: &KeyRouter) -> serde_js
         .map(|(key, routed)| {
             serde_json::json!({
                 "key": key.0.iter().map(Value::to_json).collect::<Vec<_>>(),
-                "shapes": routed.iter().map(|rs| format!("s{}", rs.num_id)).collect::<Vec<_>>(),
+                "shapes": routed.iter().map(|rs| sid_of_path(&rs.stream_path)).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -773,7 +773,7 @@ impl Engine {
                 })
                 .collect();
             let mut shapes = shapes;
-            shapes.sort_by_key(|s| s.id.strip_prefix('s').and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX));
+            shapes.sort_by_key(|s| shape_id_num(&s.id).unwrap_or(u64::MAX));
             let schemas: HashMap<TableRef, TableSchema> = st.tables.clone();
             let placements: Vec<(String, TableRef, CircuitPlacement)> = st
                 .circuit_placement

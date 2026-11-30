@@ -262,14 +262,13 @@ mod tests {
             ],
             replident: REPLICA_IDENTITY_FULL,
             pk: Some(vec!["id".into()]),
+            relation_oid: 42,
         });
         TableSchema::from_def(&crate::table_ref::TableRef::parse("items").unwrap(), &def).unwrap()
     }
 
-    /// The schema digest is the ENGINE's fence, not part of what a subscriber reads: it belongs on
-    /// change-log envelopes and nowhere else (ADR-0010). Asserted on the serialized form, because that
-    /// is what reaches a client — pgxsinkit's client reads shape streams, and a header it never asked
-    /// for is a contract it would then have to carry.
+    /// The schema digest belongs only to the internal change log (ADR-0010).
+    /// Check the serialized shape-stream envelopes that clients actually read.
     #[test]
     fn no_output_envelope_carries_the_schema_digest() {
         let ts = items();

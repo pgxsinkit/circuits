@@ -158,7 +158,11 @@ To exercise dormancy and eviction fast, boot with second-scale knobs
   visibility, and retain retryable refusal on record overflow. The gate alone cannot recover a
   transaction already sequenced before a shape's registration or a subset feed's captured HEAD.
 - **Ingest is at-least-once; consumers restore exactly-once effect.** The ingestor stamps
-  `(commit lsn, xid, seq)`; the sequencer de-duplicates by `(lsn, seq)`. Aggregates and subquery contributor
+  `(commit lsn, xid, seq)` and assigns `seq` to each published insert, update or delete before
+  filtering for tracked tables. Gaps are valid. PostgreSQL resumes from its confirmed position
+  and schema events run again. Within the same slot epoch and timeline, the durable checkpoint
+  and change-log tail establish which row appends already landed. An unfinished transaction
+  retains its original ordinals on replay. The sequencer de-duplicates by `(lsn, seq)`. Aggregates and subquery contributor
   weights are NOT idempotent under duplicates — never bypass the highwater.
 - **Plain Postgres delivery has its own frontier** (ADR-0012). Persist the actual seed snapshot
   gate and immutable registration highwater before acknowledging creation, including empty and
@@ -219,20 +223,43 @@ To exercise dormancy and eviction fast, boot with second-scale knobs
   shape is retired, nothing is purged, nothing is refused for being big. If you add work between
   `Begin` and `Commit`, it must not accumulate unbounded state of its own.
 - **Schema drift, `TRUNCATE` and a replica-identity regression retire that table's dependents**
-  (ADR 0005; `engine/drift.rs`). The compiled schema carries a fingerprint (`attnum`-ordered
-  `(name, type oid, typmod)` + `relreplident`); a pgoutput `Relation` that disagrees with it, a
-  `TRUNCATE`, or the `CIRCUITS_SCHEMA_RECONCILE_SECS` reconciler retires every shape on the
-  table and every subquery shape referencing it. Drift also re-introspects and swaps the schema in
-  all holders (TRUNCATE does not — nothing changed); the ingestor awaits the handling inline, so
-  post-DDL DML decodes against the new schema. A create that overlapped a retirement is refused by
-  the per-table **schema generation** (bumped in the retirement's own enumeration critical section,
+  (ADR 0005; `engine/drift.rs`). The compiled schema carries a fingerprint (relation OID,
+  `attnum`-ordered `(name, type oid, typmod)`, `relreplident` and primary key). A pgoutput `Relation`
+  that disagrees with it, a `TRUNCATE`, or a difference found by the
+  `CIRCUITS_SCHEMA_RECONCILE_SECS` reconciler retires every shape on the table and every subquery
+  shape referencing it. Drift also re-introspects and swaps the schema in all holders.
+  The ingestor awaits the handling inline, so
+  post-DDL DML decodes against the new schema. The decoder checks cached DML and `TRUNCATE` relation
+  OIDs against the current schema. The schema digest on each queued envelope includes that OID,
+  so the sequencer can identify changes from an already-retired relation. A create that
+  overlapped a retirement is refused by the per-table **schema generation** (bumped in the
+  retirement's own enumeration critical section,
   captured + re-checked by every create/join/reactivation) plus the per-table **resolve lock** (a
   create registering mid-resolution is refused outright). An unsettleable drift parks the table
   **unresolved** (creates refused, changes dropped, retry task running until a re-introspection
-  succeeds); the catalog restore retires any shape whose table moved while the engine was down; and
-  the circuit-tier restart is gated on the trigger's xid against the boot seed, so an at-least-once
-  re-delivery cannot become an exit loop. Never serve stale: no additive tolerance, no whole-engine
-  reset.
+  succeeds). Catalog restore retires shapes whose table moved while the engine was down.
+  The circuit-tier restart is gated on the trigger's xid
+  against the boot seed for same-OID drift, so an at-least-once re-delivery cannot become an exit loop.
+  A changed catalog OID requires rebuilding counts seeded for the previous relation. Retirement
+  remains per table.
+- **Live table admission observes a Postgres write boundary** (`engine/table_admission.rs`).
+  `POST /tables/reload` repeats the boot selectors and verifies whole-row publication coverage
+  for each new table. A bounded `SHARE` lock settles every earlier write before the engine
+  samples the WAL insertion position, and the decoder is installed before writers can resume.
+  The decoder ignores DML, relation drift and `TRUNCATE` for that table in earlier transactions.
+  This leaves publication-wide row ordinals intact and does not replace a shape's xid visibility
+  gate. The cutoff is confirmed flushed to local PostgreSQL WAL and scopes to its cluster and WAL
+  timeline. The API and subquery schema views are published together after the `TableAdmitted`
+  record is durable and the schema is rechecked. A canceled reload rolls back the provisional decoder
+  entry; retirement of an existing relation runs in an owned task. Counts pipelines are built
+  and seeded only at boot.
+- **Existing-slot boot settles newly tracked physical relations before seeding or restore.** The
+  previous decoder may already have acknowledged WAL for rows it omitted while a writer was still
+  invisible to new snapshots. A bounded `SHARE` lock waits for those writers to leave before the
+  engine restores or seeds. The catalog records the complete tracked set before ingest can run under
+  a changed selection and invalidates a parked or removed table's witness before omitting its WAL.
+  Unchanged ordinary relations use their durable OID witness. Tables with inherited children settle
+  recursively on existing-slot boot. A newly created logical slot supplies its own consistency point.
 - **The replication slot is bound to a catalog epoch** (ADR 0004; `engine/epoch.rs`). A `SlotBound
   { system_identifier, timeline_id, slot }` record in the durable catalog names the epoch every shape
   belongs to, and the slot is verified against it before **every** connection — boot and each ingestor
@@ -245,17 +272,19 @@ To exercise dormancy and eviction fast, boot with second-scale knobs
   exact failure the ADR exists to prevent — which is also why a durable catalog the engine cannot
   READ at boot is fatal (an unreadable log is not an epoch-less one), why the reset drains its
   `Dropped` records to storage BEFORE creating the new slot, and why the break stays latched until
-  the new `SlotBound` is written. A create that overlapped a reset is refused (`resetting`) or rolled
+  the new `SlotBound` is written. Before rebinding, verify the new epoch starts in an open,
+  empty change-log segment so earlier WAL cannot supply its recovery frontier.
+  A create that overlapped a reset is refused (`resetting`) or rolled
   back by the epoch component of `SchemaGens` — the whole-engine twin of the per-table schema
   generation.
 - **The change log is segmented; never append to a closed segment** (ADR 0006; `engine/src/changelog.rs`).
   The log is `changes/0`, `changes/1`, … — there is no bare `changes` stream. The ingestor rotates at
   a transaction boundary by bytes or age: create the successor, append ONE control envelope naming
   it, close the predecessor, record `ChangesRotated`. Control envelopes carry
-  `type: "__circuits.control"` and are skipped **by type, unconditionally** by every reader (never by
-  position — an abandoned rotation leaves a pointer mid-segment; `__circuits` is a reserved schema so
-  no tracked table can spell it), so they can never reach `exec_for`, an arrangement or a shape
-  stream. Every change-log position is a `LogPosition { segment, offset }` — the sequencer's
+  `type: "__circuits.control"`. Readers recognize them by type anywhere in the segment. The
+  sequencer uses a `commit_end` control to finish a held transaction when replay has no
+  remaining tracked rows. All controls are excluded from table execution, arrangements and
+  shape streams. Every change-log position is a `LogPosition { segment, offset }` — the sequencer's
   checkpoint, a dormant shape's resume state, `GET /tables/{name}/offset` — and comparing bare
   offsets across segments is wrong. Readers cross a boundary only on **closed AND drained**, and step
   to **exactly** the next segment (the writer is the only thing that walks to the first open one). A
@@ -317,10 +346,12 @@ To exercise dormancy and eviction fast, boot with second-scale knobs
   API. `GET /shapes/{id}` is 404 from the moment the record goes, pending retirement or not. If you
   add a retirement site, write `Dropped` first and go through `Engine::retire_shape_stream`.
 - **A shape id is never re-minted, and the surviving records are not the high-water mark.** The boot
-  resumes `next_shape_id` past the maximum id of every `Created` the catalog fold saw, dropped ones
-  included (`CatalogFold::max_shape_id`), before the `is_empty()` early return and in `Park` alike. A
-  dropped shape's id stays spoken for while its `shape/sN` stream is still being retired: re-minting
-  it would PUT the new shape onto the dead one's stream (`ensure_stream` is idempotent, so it
+  resumes `next_shape_id` past the maximum numeric id of every `Created` the catalog fold saw,
+  dropped ones included (`CatalogFold::max_shape_id`), before the `is_empty()` early return and in
+  `Park` alike. Postgres shape ids include the durable epoch incarnation UUID, so independently
+  created catalogs and epoch resets give clients fresh stream paths. A dropped shape's id stays
+  spoken for while its stream is still being retired: re-minting it would PUT the new shape onto
+  the dead one's stream (`ensure_stream` is idempotent, so it
   succeeds), backfill alongside rows the new predicate never matched, and then let the pending
   retirement close and delete the LIVE shape's stream — leaving a registered shape whose every append
   is `Gone`.

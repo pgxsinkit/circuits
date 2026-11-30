@@ -62,8 +62,8 @@ pub struct EnvelopeHeaders {
     /// incomplete transaction, by definition — never a transaction that opted out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<bool>,
-    /// **The schema this change was decoded under** — `SchemaFingerprint::digest` as 16 lowercase hex
-    /// characters (ADR-0010).
+    /// **The schema and relation this change was decoded under** — `SchemaFingerprint::digest`
+    /// as 16 lowercase hex characters (ADR-0010).
     ///
     /// Set by the replication ingestor on every data envelope it appends to the change log in
     /// Postgres mode, and on nothing else: never on a shape-stream (output) envelope — subscribers

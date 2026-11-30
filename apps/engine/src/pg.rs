@@ -3,7 +3,7 @@
 //! current data lives in Postgres and is read back on demand (shape backfill), while ongoing changes
 //! arrive via logical replication (see `replication.rs`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -202,6 +202,9 @@ pub fn boot_disposition(e: &anyhow::Error) -> BootFailure {
     if e.downcast_ref::<IdentityChangedDuringBoot>().is_some() {
         return BootFailure::Retryable;
     }
+    if e.is::<crate::engine::BootAdmissionUnavailable>() {
+        return BootFailure::Retryable;
+    }
     if let Some(pg) = e.chain().find_map(|c| c.downcast_ref::<tokio_postgres::Error>()) {
         return classify(failure_of(pg));
     }
@@ -237,6 +240,9 @@ pub fn boot_disposition(e: &anyhow::Error) -> BootFailure {
 pub fn boot_failure_name(e: &anyhow::Error) -> &'static str {
     if e.downcast_ref::<IdentityChangedDuringBoot>().is_some() {
         return "a migration changed a table's replica identity during boot";
+    }
+    if e.is::<crate::engine::BootAdmissionUnavailable>() {
+        return "startup admission could not establish the table's writer boundary";
     }
     if let Some(pg) = e.chain().find_map(|c| c.downcast_ref::<tokio_postgres::Error>()) {
         return failure_name(failure_of(pg));
@@ -517,15 +523,31 @@ pub async fn list_tables(client: &Client, schema: &str) -> Result<Vec<TableRef>>
         .collect())
 }
 
+/// A parent can gain partitions or inherited children without changing its own OID, so it must
+/// settle writes recursively when the engine adopts an existing slot.
+pub(crate) async fn tables_with_descendants(client: &Client, roots: &[u32]) -> Result<HashSet<u32>> {
+    if roots.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows = client
+        .query("select distinct inhparent from pg_catalog.pg_inherits where inhparent = any($1::oid[])", &[&roots])
+        .await
+        .context("read inherited tables for boot admission")?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
 /// Read the live **schema fingerprint** of every given table in ONE round trip: `pg_class` ⨝
 /// `pg_attribute`, live columns only (`attnum > 0 and not attisdropped`) in `attnum` order, plus
-/// `pg_class.relreplident` (ADR-0005).
+/// the relation OID, replica identity, and primary key (ADR-0005).
 ///
 /// A table the query finds no row for is simply **absent** from the result — that is exactly how a
 /// DROPped table is detected, by the reconciler and by the drift handler alike. The wanted set is
 /// two bound `text[]` params joined through `unnest`, so neither an odd schema name nor a large
 /// table set turns into interpolated SQL.
-pub async fn fingerprints(client: &Client, tables: &[TableRef]) -> Result<HashMap<TableRef, SchemaFingerprint>> {
+pub async fn fingerprints(
+    client: &impl tokio_postgres::GenericClient,
+    tables: &[TableRef],
+) -> Result<HashMap<TableRef, SchemaFingerprint>> {
     if tables.is_empty() {
         return Ok(HashMap::new());
     }
@@ -537,15 +559,24 @@ pub async fn fingerprints(client: &Client, tables: &[TableRef]) -> Result<HashMa
     let with_generated = publish_generated();
     let rows = client
         .query(
-            "select n.nspname, c.relname, c.relreplident::text, \
+            "with wanted as materialized ( \
+                 select n.nspname, c.relname, c.oid, c.relreplident::text, \
+                        array(select k.attname::text \
+                              from pg_index i \
+                              join pg_attribute k on k.attrelid = c.oid and k.attnum = any(i.indkey) \
+                              where i.indrelid = c.oid and i.indisprimary \
+                              order by array_position(i.indkey, k.attnum)) as pk \
+                 from pg_class c \
+                 join pg_namespace n on n.oid = c.relnamespace \
+                 join unnest($1::text[], $2::text[]) as w(s, t) on w.s = n.nspname and w.t = c.relname \
+             ) \
+             select w.nspname, w.relname, w.oid, w.relreplident, w.pk, \
                     a.attname, a.atttypid::int8, a.atttypmod \
-             from pg_class c \
-             join pg_namespace n on n.oid = c.relnamespace \
-             join unnest($1::text[], $2::text[]) as w(s, t) on w.s = n.nspname and w.t = c.relname \
+             from wanted w \
              left join pg_attribute a \
-               on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped \
+               on a.attrelid = w.oid and a.attnum > 0 and not a.attisdropped \
                   and (a.attgenerated = '' or $3::bool) \
-             order by n.nspname, c.relname, a.attnum",
+             order by w.nspname, w.relname, a.attnum",
             &[&schemas, &names, &with_generated],
         )
         .await
@@ -555,78 +586,57 @@ pub async fn fingerprints(client: &Client, tables: &[TableRef]) -> Result<HashMa
         let schema: String = r.get(0);
         let name: String = r.get(1);
         let Ok(table) = TableRef::new(&schema, &name) else { continue };
-        let replident: String = r.get(2);
+        let replident: String = r.get(3);
         let entry = out.entry(table).or_insert_with(|| SchemaFingerprint {
             columns: Vec::new(),
             replident: replident.as_bytes().first().copied().unwrap_or(b'?'),
-            // Filled by the primary-key pass below; a table without one keeps `Some(vec![])`, which
+            // A table without a primary key has `Some(vec![])`, which
             // is still a KNOWN key (and different from any real one), not "unknown".
-            pk: Some(Vec::new()),
+            pk: Some(r.get(4)),
+            relation_oid: r.get(2),
         });
         // `CREATE TABLE t ()` is legal: the LEFT JOIN then yields one all-NULL column row.
-        let Some(attname) = r.get::<_, Option<String>>(3) else { continue };
-        let type_oid: i64 = r.get(4);
-        let typmod: i32 = r.get(5);
+        let Some(attname) = r.get::<_, Option<String>>(5) else { continue };
+        let type_oid: i64 = r.get(6);
+        let typmod: i32 = r.get(7);
         entry.columns.push(FingerprintColumn { name: attname, type_oid: type_oid as u32, typmod });
-    }
-    // Second pass: the primary key, in `indkey` order. A separate query rather than another join —
-    // joining it into the column query would multiply every column row by the key width.
-    let pk_rows = client
-        .query(
-            "select n.nspname, c.relname, a.attname \
-             from pg_class c \
-             join pg_namespace n on n.oid = c.relnamespace \
-             join unnest($1::text[], $2::text[]) as w(s, t) on w.s = n.nspname and w.t = c.relname \
-             join pg_index i on i.indrelid = c.oid and i.indisprimary \
-             join pg_attribute a on a.attrelid = c.oid and a.attnum = any(i.indkey) \
-             order by n.nspname, c.relname, array_position(i.indkey, a.attnum)",
-            &[&schemas, &names],
-        )
-        .await
-        .context("read primary keys")?;
-    for r in &pk_rows {
-        let schema: String = r.get(0);
-        let name: String = r.get(1);
-        let Ok(table) = TableRef::new(&schema, &name) else { continue };
-        if let Some(fp) = out.get_mut(&table) {
-            fp.pk.get_or_insert_with(Vec::new).push(r.get(2));
-        }
     }
     Ok(out)
 }
 
 /// Introspect a table's columns (+ types), its primary key and its [`SchemaFingerprint`] from the
-/// catalog. Both the column lookup and the primary-key lookup are qualified by `(table_schema,
-/// table_name)` / the quoted qualified `to_regclass`, so same-named tables in different schemas
-/// never cross. Errors when the table does not exist — see [`introspect_opt`] for the caller that
+/// catalog. The column metadata query checks the qualified relation's OID against the fingerprint,
+/// so a replacement between the queries cannot produce a compiled schema from two relations.
+/// Errors when the table does not exist — see [`introspect_opt`] for the caller that
 /// treats "gone" as an outcome rather than a failure.
-pub async fn introspect(client: &Client, table: &TableRef) -> Result<TableDef> {
+pub async fn introspect(client: &impl tokio_postgres::GenericClient, table: &TableRef) -> Result<TableDef> {
     introspect_opt(client, table).await?.with_context(|| format!("table '{table}' not found in postgres"))
 }
 
 /// [`introspect`], but a table Postgres no longer has yields `Ok(None)` instead of an error: the
 /// schema-drift handler must tell "this table was ALTERed" from "this table was DROPped", and
 /// re-introspecting is where it finds out (ADR-0005).
-pub async fn introspect_opt(client: &Client, table: &TableRef) -> Result<Option<TableDef>> {
+pub async fn introspect_opt(client: &impl tokio_postgres::GenericClient, table: &TableRef) -> Result<Option<TableDef>> {
     let (schema, name) = (table.schema(), table.name());
     let Some(fingerprint) = fingerprints(client, std::slice::from_ref(table)).await?.remove(table) else {
         return Ok(None);
     };
+    let qualified = table.quote_qualified();
     let col_rows = client
         .query(
             "select column_name, data_type, udt_name, \
                     (is_identity = 'YES' or column_default is not null) as has_default \
              from information_schema.columns \
-             where table_schema = $1 and table_name = $2 order by ordinal_position",
-            &[&schema, &name],
+             where table_schema = $1 and table_name = $2 and pg_catalog.to_regclass($3) = $4::oid \
+             order by ordinal_position",
+            &[&schema, &name, &qualified, &fingerprint.relation_oid],
         )
         .await
         .context("introspect columns")?;
     if col_rows.is_empty() {
-        // `pg_class` had the relation but `information_schema` has no columns for it: a
-        // zero-column table, or the table was dropped between the two queries. Either way there is
-        // nothing to compile — same answer as "not found".
-        return Ok(None);
+        // `pg_class` had the relation but the metadata read does not. Retry resolution if a
+        // replacement raced the two queries, without treating it as permanently untracked.
+        bail!("table '{table}' disappeared or has no visible columns during introspection");
     }
     let mut columns = BTreeMap::new();
     for r in &col_rows {
@@ -640,23 +650,11 @@ pub async fn introspect_opt(client: &Client, table: &TableRef) -> Result<Option<
         columns.insert(name, ColumnDef { ty: map_pg_type(&dt), pg_type: Some(udt), has_default });
     }
 
-    // Composite primary keys are supported (e.g. Electric's `*_tags` tables); columns are ordered by
-    // their position in the index key so the synthesized row key is deterministic.
-    let qualified = table.quote_qualified();
-    let pk_rows = client
-        .query(
-            "select a.attname from pg_index i \
-             join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey) \
-             where i.indrelid = to_regclass($1) and i.indisprimary \
-             order by array_position(i.indkey, a.attnum)",
-            &[&qualified],
-        )
-        .await
-        .context("introspect primary key")?;
-    if pk_rows.is_empty() {
-        bail!("table '{table}' must have a primary key");
-    }
-    let primary_key: Vec<String> = pk_rows.iter().map(|r| r.get(0)).collect();
+    let primary_key = fingerprint
+        .pk
+        .clone()
+        .filter(|pk| !pk.is_empty())
+        .with_context(|| format!("table '{table}' must have a primary key"))?;
     Ok(Some(TableDef { columns, primary_key, fingerprint: Some(fingerprint) }))
 }
 
@@ -726,8 +724,9 @@ pub const PGOUTPUT: &str = "pgoutput";
 
 /// Create the logical replication slot (`pgoutput`) if it does not exist. A leftover slot with a
 /// different output plugin (e.g. `test_decoding` from an earlier engine version) is dropped and
-/// recreated — the plugin cannot be changed in place.
-pub async fn ensure_slot(client: &Client, slot: &str) -> Result<()> {
+/// recreated — the plugin cannot be changed in place. Report whether this operation created a new
+/// slot, whose initial consistency point settles writes preceding it.
+pub async fn ensure_slot(client: &Client, slot: &str) -> Result<bool> {
     let existing = client
         .query("select plugin from pg_replication_slots where slot_name = $1", &[&slot])
         .await
@@ -735,12 +734,13 @@ pub async fn ensure_slot(client: &Client, slot: &str) -> Result<()> {
     if let Some(row) = existing.first() {
         let plugin: String = row.get(0);
         if plugin == PGOUTPUT {
-            return Ok(());
+            return Ok(false);
         }
         tracing::warn!("slot '{slot}' uses plugin '{plugin}'; dropping and recreating with pgoutput");
         client.execute("select pg_drop_replication_slot($1)", &[&slot]).await.context("drop stale slot")?;
     }
-    create_slot(client, slot).await
+    create_slot(client, slot).await?;
+    Ok(true)
 }
 
 async fn create_slot(client: &Client, slot: &str) -> Result<()> {
@@ -791,16 +791,19 @@ pub async fn cluster_identity(client: &Client) -> Result<ClusterIdentity> {
     let row = client
         .query_one(
             "select (select system_identifier::text from pg_control_system()), \
-                    (select timeline_id from pg_control_checkpoint()), \
+                    case when pg_is_in_recovery() then to_hex((select timeline_id from pg_control_checkpoint())) \
+                         else left(pg_walfile_name(pg_current_wal_insert_lsn()), 8) end, \
                     to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
             &[],
         )
         .await
-        .context("read the postgres cluster identity (pg_control_system/pg_control_checkpoint)")?;
+        .context("read the postgres cluster and WAL timeline identity")?;
     let system_identifier: String = row.get(0);
-    let timeline_id: i32 = row.get(1);
+    // An active primary may start writing on a new timeline before the next checkpoint. Use
+    // the WAL file's insertion timeline so numeric replay boundaries are never applied across it.
+    let timeline_id = u32::from_str_radix(row.get(1), 16).context("invalid WAL timeline in cluster identity")?;
     let now_iso: String = row.get(2);
-    Ok(ClusterIdentity { system_identifier, timeline_id: timeline_id as u32, now_iso })
+    Ok(ClusterIdentity { system_identifier, timeline_id, now_iso })
 }
 
 /// One `pg_replication_slots` row, as far as the epoch verdict cares (ADR-0004).
@@ -876,9 +879,13 @@ pub struct PublicationInfo {
     pub publish_generated: bool,
 }
 
-/// Check that the publication can deliver whole rows for every tracked table, and learn whether it
-/// publishes stored generated columns. Errors — fatally, at boot — on a per-table column list.
-pub async fn inspect_publication(client: &Client, publication: &str, tables: &[TableRef]) -> Result<PublicationInfo> {
+/// Check that the publication delivers all row operations and full, unfiltered rows for each
+/// tracked table, and learn whether it publishes stored generated columns.
+pub async fn inspect_publication(
+    client: &impl tokio_postgres::GenericClient,
+    publication: &str,
+    tables: &[TableRef],
+) -> Result<PublicationInfo> {
     // One row-to-jsonb read rather than a version-guarded column list: `pubgencols` exists only on
     // PG18+, and asking jsonb for a missing key is simply `None`.
     let row = client
@@ -917,6 +924,27 @@ pub async fn inspect_publication(client: &Client, publication: &str, tables: &[T
                  list, or stop syncing that table.",
                 which.join(", ")
             );
+        }
+    }
+    if !tables.is_empty() {
+        let schemas: Vec<_> = tables.iter().map(|table| table.schema()).collect();
+        let names: Vec<_> = tables.iter().map(|table| table.name()).collect();
+        let uncovered = client
+            .query(
+                "select w.s, w.t from unnest($2::text[], $3::text[]) as w(s, t) \
+                 where not exists (select 1 from pg_catalog.pg_publication_tables t \
+                   join pg_catalog.pg_publication p using (pubname) \
+                   where t.pubname = $1 and t.schemaname = w.s and t.tablename = w.t \
+                     and t.rowfilter is null and p.pubinsert and p.pubupdate and p.pubdelete and p.pubtruncate) \
+                 order by w.s, w.t",
+                &[&publication, &schemas, &names],
+            )
+            .await
+            .context("check publication coverage")?;
+        if !uncovered.is_empty() {
+            let which: Vec<String> =
+                uncovered.iter().map(|r| format!("{}.{}", r.get::<_, &str>(0), r.get::<_, &str>(1))).collect();
+            bail!("publication '{publication}' must publish all rows and changes for {}", which.join(", "));
         }
     }
     Ok(PublicationInfo { publish_generated })

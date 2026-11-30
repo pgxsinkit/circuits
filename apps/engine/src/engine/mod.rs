@@ -38,6 +38,7 @@ mod planning;
 pub mod replay;
 mod retirement;
 mod sequencer;
+mod table_admission;
 #[cfg(test)]
 mod tests;
 
@@ -63,6 +64,8 @@ pub(crate) use output::{
     absolute_envelope, apply_envelope, delete_envelopes, needs_absolute_emission, translate_output,
 };
 pub use planning::CircuitPlacement;
+pub(crate) use table_admission::BootAdmissionUnavailable;
+pub use table_admission::{ReloadConflict, ReloadUnavailable};
 
 /// Boot phases behind `GET /ready` (see [`Engine::health`]).
 const HEALTH_WAITING: u8 = 0;
@@ -253,12 +256,15 @@ pub struct Engine {
     /// tables the engine can **currently decode and route**, and the single place a drift swaps a
     /// schema (ADR-0005).
     ///
-    /// It is a subset of `EngineState::tables` (which is what the engine *knows about*, and what
-    /// the reconciler reconciles): a table whose drift is unresolved is removed from here, so its
+    /// A table whose drift is unresolved is removed from here, so its
     /// changes are dropped at the decoder rather than decoded against a schema the engine knows is
     /// stale, while staying in `tables` so it is still reconciled and still gives API callers the
-    /// specific "unresolved, retry" refusal rather than "unknown table".
+    /// specific "unresolved, retry" refusal rather than "unknown table". Live admission stages the
+    /// decoder here before it exposes the table to requests through `EngineState::tables`.
     tables_shared: SharedTables,
+    /// Table selectors are fixed by the successful Postgres boot. Live admission only re-evaluates
+    /// those selectors and uses the dynamic serving tier.
+    table_selectors: Arc<std::sync::OnceLock<Vec<TableSelector>>>,
     /// Ordered writer for the durable shape catalog (see [`CATALOG_STREAM`]).
     catalog_tx: CatalogWriter,
     /// Shape streams whose retirement (close, then delete — ADR-0007) storage refused, retried in
@@ -909,9 +915,14 @@ fn family_node_id(ts: &TableSchema, key_cols: &[usize]) -> String {
     format!("family:{}:{cols}", ts.table)
 }
 
-/// Shape id (`s<N>`) from its stream path (`shape/s<N>`) — the key `emitted` counters are kept by.
+/// The public shape id from its stream path, also the key for emitted counters.
 fn sid_of_path(stream_path: &str) -> &str {
     stream_path.strip_prefix("shape/").unwrap_or(stream_path)
+}
+
+/// The routing number in a library shape id (`sN`) or a Postgres shape id (`sN-<epoch UUID>`).
+fn shape_id_num(id: &str) -> Option<u64> {
+    id.strip_prefix('s')?.split('-').next()?.parse().ok()
 }
 
 impl Engine {
@@ -1018,6 +1029,7 @@ impl Engine {
             pending_flips,
             degrade,
             tables_shared: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            table_selectors: Arc::default(),
             catalog_tx,
             retirements,
             purge_barriers: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1400,7 +1412,7 @@ impl Engine {
         // the phase is reset rather than left wherever the last attempt stopped: `/ready` must say
         // `waiting` while the engine is trying to reach Postgres, not `starting`.
         self.health.store(HEALTH_WAITING, std::sync::atomic::Ordering::Relaxed);
-        let client = crate::pg::connect(&url).await?;
+        let mut client = crate::pg::connect(&url).await?;
         // `wal_level` is checked explicitly, first, rather than left to surface as a slot-creation
         // failure: it needs a Postgres RESTART to change, so it deserves its own named refusal.
         crate::pg::check_wal_level(&client).await?;
@@ -1412,56 +1424,17 @@ impl Engine {
         // Recheck after the catalog read too; a slot acquired during that read requires a
         // new fold after its owner leaves. This is a startup guard, not a distributed lease.
         self.set_epoch_slot(slot);
-        let (fold, epoch_verdict) = loop {
+        let (fold, epoch_verdict, fresh_slot) = loop {
             self.wait_for_idle_slot_at_boot(&client, slot).await?;
-            let fold = self.fold_catalog().await.map_err(|e| {
-                if e.downcast_ref::<catalog::CatalogPredatesQualification>().is_some() {
-                    return e;
-                }
-                e.context(
-                    "durable catalog unreadable; refusing to decide the epoch (an unreadable catalog is \
-                         not an empty one — booting on would create a slot at the current WAL head and \
-                         silently orphan every shape already in the log). Fix durable-streams and restart.",
-                )
-            })?;
+            let fold = self.fold_catalog().await.context("reading the durable catalog before verifying the epoch")?;
             self.adopt_epoch_binding(fold.binding.clone());
-            let checked = self.verify_epoch_at_boot(&client, slot).await?;
+            let (checked, fresh_slot) = self.verify_epoch_at_boot(&client, slot).await?;
             if matches!(checked, epoch::Verdict::Busy { .. }) {
                 continue;
             }
-            break (fold, checked);
+            break (fold, checked, fresh_slot);
         };
-        // An empty setting means `*`, i.e. `public.*`: every table with a PK in `public` — NOT every
-        // schema (introspect-all sets REPLICA IDENTITY FULL, which is not ours to do to managed
-        // system schemas). `schema.*` opts another schema in explicitly.
-        let default_all = [TableSelector::AllIn(crate::table_ref::PUBLIC_SCHEMA.to_string())];
-        // Was the wildcard ASKED for, or is it the default? An explicit `schema.*` that finds
-        // nothing is a misconfiguration (wrong schema name, or the migrations never ran) and aborts
-        // the boot; the default `public.*` finding nothing is just an empty database, which is a
-        // legitimate cold start.
-        let explicit = !selectors.is_empty();
-        let selectors: &[TableSelector] = if explicit { selectors } else { &default_all };
-        // Resolve the selectors to a de-duplicated, ordered table set (a table named twice — say
-        // `other.*` plus `other.items` — is introspected once).
-        let mut tables: Vec<TableRef> = Vec::new();
-        for sel in selectors {
-            match sel {
-                TableSelector::AllIn(schema) => {
-                    let discovered = crate::pg::list_tables(&client, schema).await?;
-                    if explicit && discovered.is_empty() {
-                        bail!(
-                            "CIRCUITS_PG_TABLES selects '{schema}.*', but schema '{schema}' \
-                             has no base tables with a primary key"
-                        );
-                    }
-                    tracing::info!("introspect-all '{schema}.*': {} table(s)", discovered.len());
-                    tables.extend(discovered);
-                }
-                TableSelector::One(t) => tables.push(t.clone()),
-            }
-        }
-        tables.sort();
-        tables.dedup();
+        let tables = table_admission::resolve_selectors(&client, selectors, true).await?;
         // The publication is inspected BEFORE the first introspection, because it decides what a
         // fingerprint even contains: pgoutput publishes stored generated columns only when
         // `pubgencols = 's'`, and a column list means the wire can never deliver the row the
@@ -1473,12 +1446,35 @@ impl Engine {
         if pubinfo.publish_generated {
             tracing::info!("publication '{publication}' publishes stored generated columns");
         }
+        let lineage = crate::pg::cluster_identity(&client).await?;
         let mut compiled = HashMap::new();
         for t in &tables {
             let def = crate::pg::introspect_for_boot(&client, t).await?;
-            let ts = TableSchema::from_def(t, &def)?;
+            let mut ts = TableSchema::from_def(t, &def)?;
+            ts.admission = fold
+                .table_admissions
+                .get(t)
+                .filter(|fence| {
+                    matches!(epoch_verdict, epoch::Verdict::Ok { .. })
+                        && fence.on_lineage(&lineage.system_identifier, lineage.timeline_id)
+                })
+                .cloned()
+                .map(Arc::new);
             compiled.insert(t.clone(), ts);
         }
+        let boot_tracking = catalog::TrackedRelations {
+            system_identifier: lineage.system_identifier,
+            timeline_id: lineage.timeline_id,
+            relations: compiled
+                .iter()
+                .filter_map(|(table, ts)| ts.relation_oid().map(|oid| (table.clone(), oid)))
+                .collect(),
+        };
+        let previous_tracking = fold.tracked_relations.as_ref().filter(|tracked| {
+            tracked.system_identifier == boot_tracking.system_identifier
+                && tracked.timeline_id == boot_tracking.timeline_id
+        });
+        let tracking_changed = previous_tracking != Some(&boot_tracking);
         *self.tables_shared.write().unwrap() = compiled.clone();
         self.state.lock().await.tables = compiled.clone();
         self.subqueries.lock().await.set_schemas(Arc::new(compiled.clone()));
@@ -1486,9 +1482,35 @@ impl Engine {
         // The slot and catalog were vouched for before the startup writes above.
         // Segmentation follows that same fresh fold, never one captured while an owner was active.
         self.init_change_log(fold.current_segment, fold.segment_starts.clone(), &fold.start_pos()).await?;
+        let mut ingest_progress = crate::replication::IngestProgress::default();
         let restored = match epoch_verdict {
             // Either the epoch is intact or this boot just started one. Restore as usual.
-            epoch::Verdict::FirstBoot | epoch::Verdict::Ok { .. } => Some(fold),
+            epoch::Verdict::FirstBoot | epoch::Verdict::Ok { .. } => {
+                let same_timeline = !matches!(epoch_verdict, epoch::Verdict::Ok { timeline_changed: true });
+                if same_timeline {
+                    let flushed: String =
+                        client.query_one("select pg_current_wal_flush_lsn()::text", &[]).await?.get(0);
+                    let recovery = crate::replication::recover_ingest_progress(
+                        &self.ds,
+                        fold.start_pos(),
+                        self.changes.state().current(),
+                        fold.start_highwater(),
+                        crate::pg::lsn_to_u64(&flushed),
+                        self.bound_ingest_epoch(),
+                    );
+                    ingest_progress = tokio::select! {
+                        biased;
+                        _ = self.shutdown.wait() => bail!("{}", sequencer::SHUTTING_DOWN),
+                        result = recovery => result?,
+                    };
+                }
+                if !fresh_slot {
+                    // The previous decoder could have acknowledged an invisible commit for a
+                    // relation it omitted. Settle those writers before any seed or replay.
+                    self.settle_boot_tables(&mut client, &compiled, previous_tracking, &boot_tracking).await?;
+                }
+                Some(fold)
+            }
             epoch::Verdict::Busy { .. } => unreachable!("busy slots are waited out before startup writes"),
             epoch::Verdict::Break(reason) => {
                 // Park the records (see `RestoreMode::Park`): nothing is resumed, so no old-epoch
@@ -1530,12 +1552,27 @@ impl Engine {
                 .await
                 .context("restoring the durable shape catalog")?;
         }
+        if tracking_changed && self.epoch_broken().is_none() {
+            // Wait before the new decoder can acknowledge WAL for a removed table. A later boot
+            // must compare its selection with this scope, even when this process dies at once.
+            let persisted = self.catalog_tx.send_durable(CatalogEvent::TablesTracked {
+                system_identifier: boot_tracking.system_identifier,
+                timeline_id: boot_tracking.timeline_id,
+                relations: boot_tracking.relations,
+            });
+            tokio::select! {
+                biased;
+                _ = self.shutdown.wait() => bail!("{}", sequencer::SHUTTING_DOWN),
+                _ = persisted => {}
+            }
+        }
         {
             let mut st = self.state.lock().await;
             self.ensure_sequencer(&mut st);
         }
         // The boot's last fallible step is behind it: from here it succeeds, and a later call is
         // refused up front (see the doc comment).
+        self.table_selectors.set(selectors.to_vec()).expect("selectors are installed once at successful boot");
         self.replicator_started.store(true, std::sync::atomic::Ordering::SeqCst);
         // The ingestor reads the LIVE schema view (not a boot-time copy) and reports schema drift
         // / TRUNCATE back through `SchemaEvents`, which `Engine` implements (see `engine::drift`).
@@ -1556,6 +1593,7 @@ impl Engine {
             self.repl_lsn.clone(),
             self.repl_sync.clone(),
             self.txn_cfg.lock().unwrap().clone(),
+            ingest_progress,
             self.shutdown.clone(),
             party,
         ));

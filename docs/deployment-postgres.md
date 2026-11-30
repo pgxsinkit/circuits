@@ -72,6 +72,17 @@ wait to two seconds and retries startup after a timeout. It reads the table defi
 the ALTER. It prints `ENGINE_LISTENING <addr>` once ready. Keep one replica per catalog and use
 `Recreate` as below.
 
+### Rebuilding from an earlier development version
+
+Keep the source Postgres database. Stop the old engine, start the new deployment with an empty
+log-server data volume and a fresh replication slot, and point the sync service at it. Once the
+old slot is decommissioned it can release its retained WAL.
+
+Each newly bound Postgres epoch gives its shapes distinct stream handles. On re-subscribe, the
+pgxsinkit client sees the changed handle, discards the saved offset and replaces that shape's
+synced rows from the new snapshot. This also covers clients reconnecting after time offline.
+An ordinary engine restart with its catalog intact resumes the same stream.
+
 ### Configuration reference
 
 Every query and logical replication connection requests `TimeZone=UTC` and `DateStyle=ISO` at
@@ -223,8 +234,8 @@ Two caveats worth knowing rather than discovering:
 
 ## Operating notes
 
-- **Adding a table:** add it to `CIRCUITS_PG_TABLES` and restart the engine. It will set
-  replica identity on the new table and introspect it at startup.
+- **Adding a table.** After the migration, call `POST /tables/reload` if the table matches an
+  existing selector. To change `CIRCUITS_PG_TABLES` itself, update the configuration and restart.
 - **Change-log disk is bounded by segment size/age and the retain window.** Every committed change
   rides one ordered log on the durable-streams server, which the engine rotates into segments
   (`changes/0`, `changes/1`, …) by `CIRCUITS_CHANGES_SEGMENT_BYTES` (1 GiB) or
@@ -391,8 +402,8 @@ Two caveats worth knowing rather than discovering:
   schema with what Postgres reports — on each pgoutput `Relation` message (which Postgres re-sends
   after DDL) and on a background reconciler tick (`CIRCUITS_SCHEMA_RECONCILE_SECS`, default
   60 s, for DDL that no write follows, and for primary-key changes, which the replication stream
-  cannot describe). On any difference — a column added, dropped, retyped or reordered, a changed
-  primary key, or a `REPLICA IDENTITY` reset from `FULL` (which the engine re-asserts) — it
+  cannot describe). On any difference — a changed relation OID, a column added, dropped, retyped or
+  reordered, a changed primary key, or a `REPLICA IDENTITY` reset from `FULL` (which the engine re-asserts) — it
   re-introspects the table and **retires every shape that depends on it**: the streams are closed and
   deleted, and clients re-subscribe and backfill through the new schema. Rows already on a stream can
   never gain a new column, so this is enforced rather than hoped for. `TRUNCATE` retires the same
@@ -402,10 +413,9 @@ Two caveats worth knowing rather than discovering:
   One exception: a table with a counts pipeline (`CIRCUITS_DBSP_COUNTS`) has no runtime
   circuit rebuild, so the engine additionally exits (code `75`) to be restarted once the retirements
   have landed — plan migrations _and truncates_ on those tables like a rolling restart.
-- **Migrating while the engine is stopped works too.** Every shape record stores the fingerprint its
-  table had when the shape was created; at boot the engine re-introspects and retires any shape whose
-  table moved while it was down, so a restart after a migration is a resync of the affected tables,
-  never a silent resume over the old schema.
+- **Schema changes while the engine is stopped.** A shape record stores its table's fingerprint.
+  At boot, the engine retires shapes whose tables changed, including a replacement with identical
+  columns, primary key and replica identity.
 - **When a migration cannot be settled, the table is parked, not guessed at.** If the engine cannot
   re-introspect (Postgres unreachable) or cannot get the `ACCESS EXCLUSIVE` lock to restore
   `REPLICA IDENTITY FULL` within 5 s, the table becomes **unresolved**: its shapes are retired, its
@@ -419,9 +429,19 @@ Two caveats worth knowing rather than discovering:
   `pg_publication.pubgencols` (PG18+): the engine includes them in a table's schema fingerprint
   exactly when the publication publishes them. The engine's own `<slot>_pub` is `FOR ALL TABLES` and
   satisfies both; point it at a hand-made publication only if it does too.
-- **Dropping a table is one-way until a restart.** A table dropped from Postgres has its shapes
-  retired and is untracked; re-creating it under the same name does not resume syncing — restart the
-  engine, exactly as when adding a table.
+- **To sync a new or re-created table without restarting, call `POST /tables/reload`.** The engine
+  re-evaluates its configured `CIRCUITS_PG_TABLES` selectors. Eligible tables are ordinary permanent
+  tables with a primary key and whole-row publication coverage for insert, update, delete and
+  truncate. The publication must cover the replacement relation when a custom publication lists
+  tables individually. The response lists the canonical table names added by that call. A retry is
+  safe, including after a lock timeout or a lost response. A table with an existing counts pipeline
+  triggers exit `75` when a replacement is ready for reseeding on restart.
+- **When a restart discovers a new or replaced relation on an existing slot, readiness waits for
+  its writers to settle.** PostgreSQL can commit WAL while its rows are still invisible to new
+  snapshots. The engine takes a bounded `SHARE` lock before seeding or restoring and retries on lock
+  timeout. Unchanged
+  ordinary tables reuse their witness. Tables with inherited children lock recursively at existing-slot
+  boot. The engine role needs permission to take that lock on any of these relations.
 - **Permissions:** the engine's Postgres role needs `SELECT` on the watched tables, ownership (for
   `ALTER TABLE … REPLICA IDENTITY`), and the `REPLICATION` attribute (to create/read the slot).
 - **Introspection surface:** the engine's control port also serves the pipeline-visualizer backend —

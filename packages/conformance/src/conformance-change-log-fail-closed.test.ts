@@ -22,7 +22,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { createServer, request } from "node:http";
 
-import type { Row, Schema } from "@circuits/protocol";
+import { type Row, type Schema, tableDDL } from "@circuits/protocol";
 
 import { createShape, foldStream, pgQuery, sleep, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";
@@ -321,6 +321,42 @@ describe("a change the sequencer cannot process (ADR-0010)", () => {
     },
     120000,
   );
+
+  it("consumes queued changes to the old relation even when the replacement's schema is identical", async () => {
+    let proxy: ChangeReadProxy | undefined;
+    h = await bootHarness(schema, {
+      engineEnv: { CIRCUITS_SCHEMA_RECONCILE_SECS: "3600" },
+      wrapEngineDs: async (url) => (proxy = await startChangeReadProxy(url)),
+    });
+
+    await pg("INSERT INTO items VALUES (1, 10)");
+    await drainEngine(h);
+    const before = await createShape(h, { table: "items", where: matchAll });
+    const digest = await tableSchemaDigest("items");
+    const changes = `${h.dsUrl}/changes/${await currentSegment()}`;
+    proxy!.holdChangeLogReads(true);
+    await pg("INSERT INTO items VALUES (2, 11)");
+    await waitFor(() => proxy!.heldChangeDigests().includes(digest), "an old-relation page to be held");
+
+    await pg(`
+      DROP TABLE items;
+      ${tableDDL("items", schema.tables.items!)};
+      ALTER TABLE items REPLICA IDENTITY FULL;
+      INSERT INTO items VALUES (20, 12);
+    `);
+    await waitFor(async () => (await foldStream(changes)).has("20"), "the replacement's write to reach the change log");
+    expect(await shapeStatus(before.shapeId)).toBe(404);
+    expect(await tableSchemaDigest("items")).not.toBe(digest);
+    proxy!.holdChangeLogReads(false);
+
+    await waitFor(async () => (await counter("sequencer_stale_schema_skipped_total")) > 0, "the old OID to be skipped");
+    expect(await changeLogFailure()).toBeNull();
+    const fresh = await createShape(h, { table: "items", where: matchAll });
+    expect([...(await foldStream(fresh.streamUrl)).keys()]).toEqual(["20"]);
+    await pg("INSERT INTO items VALUES (21, 13)");
+    await drainEngine(h);
+    expect([...(await foldStream(fresh.streamUrl)).keys()].sort()).toEqual(["20", "21"]);
+  }, 120000);
 
   it("parks on an envelope it cannot process, survives a restart there, and is recovered by a reset", async () => {
     h = await bootHarness(schema);

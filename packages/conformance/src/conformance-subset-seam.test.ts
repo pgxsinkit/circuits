@@ -28,7 +28,8 @@ import { lsnToU64, type SubsetSubscription } from "@circuits/client";
 import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
 import pg from "pg";
 
-import { bootHarness, drainEngine, type Harness } from "./harness.js";
+import { createShape, streamKeys, tableLockWaiters, waitFor } from "./engine-native.js";
+import { bootHarness, changesTail, drainEngine, type Harness } from "./harness.js";
 
 const schema: Schema = {
   tables: { items: { columns: { id: { type: "int" }, n: { type: "int" } }, primaryKey: "id" } },
@@ -519,5 +520,72 @@ describe("a committed transaction invisible to the snapshot (subset + full-shape
     }
     expect(folded.has(String(FENCE_ID)), "the shape applied the fence row").toBe(true);
     expect(rowsOf(folded.values())).toEqual(await truth());
+  });
+
+  it("wildcard boot includes an acknowledged write that was invisible on the previously untracked table", async () => {
+    const harness = (h = await bootHarness(schema, {
+      durableStreamsDurability: "wal",
+      engineEnv: { CIRCUITS_PG_TABLES: "public.*" },
+    }));
+    await sql("CREATE TABLE late_items (id int PRIMARY KEY); ALTER TABLE late_items REPLICA IDENTITY FULL");
+    const tables = (await (await realFetch(`${harness.engineUrl}/tables`)).json()) as {
+      tables: { table: string }[];
+    };
+    expect(tables.tables.map(({ table }) => table)).not.toContain("public.late_items");
+
+    const xid = await holdCommit("INSERT INTO late_items VALUES (1)");
+    const [flush] = await sql("SELECT pg_current_wal_flush_lsn()::text AS lsn");
+    await drainEngine(harness);
+    await waitFor(async () => {
+      const [row] = await sql(
+        "SELECT confirmed_flush_lsn >= $2::pg_lsn AS confirmed FROM pg_replication_slots WHERE slot_name = $1",
+        [harness.slot, flush!.lsn],
+      );
+      return row?.confirmed === true;
+    }, "the slot to confirm WAL past the untracked write");
+    expect(await changesTail(harness.dsUrl, harness.engineUrl)).toBeNull();
+    await expectInvisible(xid);
+
+    const creating = harness.restartEngine().then(() => createShape(harness, { table: "late_items" }));
+    let settled = false;
+    void creating.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    try {
+      // The old engine can finish the empty backfill. The fixed engine waits for the writer.
+      await waitFor(
+        async () => settled || (await tableLockWaiters(harness, "late_items")).length > 0,
+        "the restarted engine to settle the writer or finish the backfill",
+        10000,
+      );
+      await expectInvisible(xid);
+    } finally {
+      await release();
+      await creating.catch(() => {});
+    }
+
+    const shape = await creating;
+    await sql("INSERT INTO late_items VALUES (2)");
+    await drainEngine(harness);
+    expect(await streamKeys(shape.streamUrl)).toEqual(["1", "2"]);
+
+    const writer = new pg.Client({ connectionString: harness.pgUrl });
+    await writer.connect();
+    try {
+      // A later boot recognises the same relation and can keep serving it while a writer is open.
+      await writer.query("BEGIN; INSERT INTO late_items VALUES (3)");
+      await harness.restartEngine();
+      expect((await realFetch(`${harness.engineUrl}/shapes/${shape.shapeId}`)).status).toBe(200);
+      await writer.query("COMMIT");
+    } finally {
+      await writer.end();
+    }
+    await drainEngine(harness);
+    expect(await streamKeys(shape.streamUrl)).toEqual(["1", "2", "3"]);
   });
 });

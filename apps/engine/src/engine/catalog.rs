@@ -2,6 +2,7 @@
 //! task, and boot-time restore/resume of shapes.
 
 use super::*;
+use std::collections::BTreeMap;
 
 /// The engine's durable **shape catalog**: an append-only event stream replayed at boot so a
 /// restart re-registers every shape itself instead of requiring a client re-registration storm.
@@ -151,10 +152,30 @@ pub(crate) enum CatalogEvent {
         table: TableRef,
         fingerprint: crate::schema::SchemaFingerprint,
     },
+    /// Transactions before this WAL boundary predate live tracking of the table. Keeping the
+    /// boundary in the catalog prevents slot replay from decoding previously omitted rows or
+    /// treating an older TRUNCATE as a new event after a restart.
+    TableAdmitted {
+        table: TableRef,
+        fence: crate::schema::AdmissionBoundary,
+    },
+    /// The decoder's complete scope at boot, recorded before it can acknowledge WAL. Tables
+    /// removed from selectors must stop qualifying for the next boot's unchanged-table fast path.
+    TablesTracked {
+        system_identifier: String,
+        timeline_id: u32,
+        relations: BTreeMap<TableRef, u32>,
+    },
+    /// A table's scope changed while running. Removing a relation's witness must be durable
+    /// before the decoder is allowed to omit any of its WAL.
+    TableTrackingChanged {
+        table: TableRef,
+        relation_oid: Option<u32>,
+    },
     /// The engine created (or first adopted) its replication slot: the **epoch** every shape after
     /// this point in the log belongs to (ADR-0004). The LAST one wins — a reset appends a new one
     /// after the `Dropped` records of the epoch it ended, so a fold reads "these shapes, in this
-    /// epoch" straight off the log.
+    /// epoch" straight off the log. This binding uses publication-wide change ordinals.
     SlotBound(crate::engine::epoch::SlotBinding),
 }
 
@@ -523,6 +544,9 @@ fn event_kind(ev: &CatalogEvent) -> &'static str {
         CatalogEvent::ChangesRotated { .. } => "changesRotated",
         CatalogEvent::ChangesSegmentDeleted { .. } => "changesSegmentDeleted",
         CatalogEvent::SchemaChanged { .. } => "schemaChanged",
+        CatalogEvent::TableAdmitted { .. } => "tableAdmitted",
+        CatalogEvent::TablesTracked { .. } => "tablesTracked",
+        CatalogEvent::TableTrackingChanged { .. } => "tableTrackingChanged",
         CatalogEvent::SlotBound(_) => "slotBound",
     }
 }
@@ -614,9 +638,7 @@ impl std::fmt::Display for RestoreStreamVanished {
 
 /// Is this raw catalog event missing what ADR-0008 requires of it? `Some(detail)` names it.
 ///
-/// Positive-checking the raw JSON rather than trusting the deserializer, exactly like
-/// [`predates_segmentation`]: an event the strict deserializer cannot read is otherwise silently
-/// skipped by the fold, which for a `Created` would mean a shape that simply disappears at boot.
+/// Check the raw JSON so the error names the unsupported catalog format.
 fn predates_subscriptions(ev: &serde_json::Value) -> Option<String> {
     let kind = ev.get("t").and_then(serde_json::Value::as_str).unwrap_or("<untagged>");
     if ev.get("eid").and_then(serde_json::Value::as_str).is_none() {
@@ -633,17 +655,9 @@ fn predates_subscriptions(ev: &serde_json::Value) -> Option<String> {
     None
 }
 
-/// The numeric half of a shape id (`s7` -> `7`). `None` for anything that is not one — the ids the
-/// engine mints always are, and a foreign spelling must not silently reset the id counter.
-fn shape_id_num(id: &str) -> Option<u64> {
-    id.strip_prefix('s')?.parse().ok()
-}
-
 /// Is this raw catalog event a pre-ADR-0006 change-log position? `Some(detail)` names it.
 ///
-/// Deliberately positive-checking the OLD spelling rather than trusting the strict deserializer to
-/// fail: an unparseable event is otherwise silently skipped by the fold, which for an `Offset` would
-/// silently restart the sequencer from the beginning of the log.
+/// Check the old spelling in the raw JSON so the error names the unsupported catalog format.
 fn predates_segmentation(ev: &serde_json::Value) -> Option<String> {
     match ev.get("t").and_then(serde_json::Value::as_str) {
         Some("offset") if ev.get("offset").is_some_and(serde_json::Value::is_string) => {
@@ -661,9 +675,8 @@ fn predates_segmentation(ev: &serde_json::Value) -> Option<String> {
 /// Did the shape's table move while the engine was down? `Some(description)` if so.
 ///
 /// Only Postgres-mode tables can answer: a library-mode table has no fingerprint on either side and
-/// is restored as before. A record with no fingerprint of its own, over a table that HAS one, cannot
-/// be vouched for and is retired — greenfield, so that is a catalog written before the field
-/// existed, not a format to keep compatibility with.
+/// is restored as before. A record without a fingerprint cannot establish that its
+/// stream was seeded from the compiled relation, so it is retired through the normal catalog path.
 fn schema_moved_while_down(rec: &ShapeRecord, compiled: &HashMap<TableRef, TableSchema>) -> Option<String> {
     let now = compiled.get(&rec.table)?.fingerprint.as_ref()?;
     match &rec.fingerprint {
@@ -770,6 +783,13 @@ type Restored = (
 /// Reading and deciding are separate because the epoch check has to happen between them (ADR-0004):
 /// the binding to verify against is in the log, and no shape may be resumed before the verdict is
 /// in.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TrackedRelations {
+    pub(crate) system_identifier: String,
+    pub(crate) timeline_id: u32,
+    pub(crate) relations: BTreeMap<TableRef, u32>,
+}
+
 pub(crate) struct CatalogFold {
     recs: HashMap<String, Restored>,
     /// Shapes whose `Dropped` intent is in the log with no `Retired` completion after it: shape id →
@@ -783,8 +803,8 @@ pub(crate) struct CatalogFold {
     /// ones later dropped. `None` = the log created no shape.
     ///
     /// This, and not the surviving records, is the restart's id high-water mark. A dropped shape's
-    /// id stays spoken for as long as anything of it survives: its `shape/sN` stream lives until the
-    /// retirement lands, so re-minting `sN` would hand a brand-new shape the dead one's stream —
+    /// id stays spoken for as long as anything of it survives: its stream lives until the
+    /// retirement lands, so re-minting the id would hand a brand-new shape the dead one's stream —
     /// `ensure_stream` is idempotent, so the PUT succeeds, the backfill appends to a stream holding
     /// pre-`TRUNCATE` rows, and the pending retirement then closes and deletes the LIVE shape's
     /// stream (and records `Retired` against a registered shape, whose appends are `Gone` from then
@@ -803,6 +823,8 @@ pub(crate) struct CatalogFold {
     /// The last `SlotBound`: the epoch these shapes belong to. `None` = nothing ever claimed one,
     /// which is a genuine first boot.
     pub(crate) binding: Option<crate::engine::epoch::SlotBinding>,
+    pub(crate) table_admissions: HashMap<TableRef, crate::schema::AdmissionBoundary>,
+    pub(crate) tracked_relations: Option<TrackedRelations>,
     /// Every `eid` this fold has already applied (ADR-0008). The writer retries a failed append in
     /// place, so a response lost after the append committed leaves the SAME event in the log twice;
     /// applying the second copy is exactly the double-count this set exists to prevent.
@@ -821,6 +843,8 @@ impl Default for CatalogFold {
             start_pos: LogPosition::start(),
             start_highwater: None,
             binding: None,
+            table_admissions: HashMap::new(),
+            tracked_relations: None,
             current_segment: 0,
             segment_starts: std::collections::BTreeMap::new(),
             seen: HashSet::new(),
@@ -919,9 +943,33 @@ impl CatalogFold {
             // Audit only (see the variant): the shapes it explains are already `Dropped`,
             // and the boot's own introspection is the authority on the schema.
             CatalogEvent::SchemaChanged { .. } => {}
+            CatalogEvent::TableAdmitted { table, fence } => {
+                self.table_admissions.insert(table, fence);
+            }
+            CatalogEvent::TablesTracked { system_identifier, timeline_id, relations } => {
+                self.tracked_relations = Some(TrackedRelations { system_identifier, timeline_id, relations });
+            }
+            CatalogEvent::TableTrackingChanged { table, relation_oid } => {
+                if let Some(tracked) = self.tracked_relations.as_mut() {
+                    if let Some(oid) = relation_oid {
+                        tracked.relations.insert(table, oid);
+                    } else {
+                        tracked.relations.remove(&table);
+                    }
+                }
+            }
             // The LAST binding is the epoch in force. A reset appends its new one after the
             // `Dropped` records of the epoch it ended, so the two always agree.
-            CatalogEvent::SlotBound(binding) => self.binding = Some(binding),
+            CatalogEvent::SlotBound(binding) => {
+                self.table_admissions
+                    .retain(|_, fence| fence.on_lineage(&binding.system_identifier, binding.timeline_id));
+                if self.tracked_relations.as_ref().is_some_and(|tracked| {
+                    tracked.system_identifier != binding.system_identifier || tracked.timeline_id != binding.timeline_id
+                }) {
+                    self.tracked_relations = None;
+                }
+                self.binding = Some(binding);
+            }
         }
     }
 
@@ -929,6 +977,10 @@ impl CatalogFold {
     /// anything resumes (see `Engine::init_change_log`).
     pub(crate) fn start_pos(&self) -> LogPosition {
         self.start_pos.clone()
+    }
+
+    pub(crate) fn start_highwater(&self) -> Option<(u64, u64)> {
+        self.start_highwater
     }
 
     /// Every `Dropped` with no `Retired` after it: `(shape id, stream path)`, sorted by id so the
@@ -985,9 +1037,7 @@ impl Engine {
             let (events, next, up_to_date) = self.ds.read_json(CATALOG_STREAM, &off).await?;
             for ev in events {
                 // The catalog is engine-written, so `rec.table` is ALWAYS the canonical
-                // `schema.name` (`ShapeRecord`'s strict deserializer enforces it). A bare one can
-                // only be a catalog written before ADR-0002: refuse the boot naming the record,
-                // rather than let the strict deserializer turn it into a silently skipped event.
+                // `schema.name`. A bare name identifies a catalog written before ADR-0002.
                 if let Some(raw) = ev.pointer("/rec/table").and_then(serde_json::Value::as_str)
                     && crate::table_ref::TableRef::parse(raw).is_ok_and(|t| t.as_str() != raw)
                 {
@@ -996,20 +1046,15 @@ impl Engine {
                         detail: format!("bare table name '{raw}' in shape {id}"),
                     }));
                 }
-                // Same stance for a pre-segmentation change-log position (ADR-0006): refuse the
-                // boot naming it, rather than let the strict deserializer turn it into a silently
-                // skipped event.
+                // Name the unsupported position or subscription format in the refusal.
                 if let Some(detail) = predates_segmentation(&ev) {
                     return Err(anyhow::Error::new(CatalogPredatesSegmentation { detail }));
                 }
-                // ...and for an event written before ADR-0008 (no `eid`, no `subscription`): the
-                // fold cannot de-duplicate or rebuild the live set, and both failures are silent.
                 if let Some(detail) = predates_subscriptions(&ev) {
                     return Err(anyhow::Error::new(CatalogPredatesSubscriptions { detail }));
                 }
                 let eid = ev["eid"].as_str().unwrap_or_default().to_string();
-                let strict_seed = ev["t"] == "seeded";
-                if strict_seed {
+                if ev["t"] == "seeded" {
                     // These fields are mandatory in the modern witness even though their shared
                     // types accept missing fields for legacy records. An explicit null floor is
                     // the valid no-history registration boundary; omission is not that proof.
@@ -1022,25 +1067,15 @@ impl Engine {
                         }
                     }
                 }
-                // A modern Created promises original seed/source coverage. Skipping a malformed
-                // one would erase an acknowledged shape before apply_catalog can refuse its format.
-                let strict_created =
-                    ev["t"] == "created" && ev.get("delivery_format").is_some_and(|format| !format.is_null());
-                let strict_context = if strict_created {
-                    let id = ev.pointer("/rec/id").and_then(serde_json::Value::as_str).unwrap_or("<unknown>");
+                // Skipping an unreadable record could erase an epoch binding, a checkpoint,
+                // or a shape that clients already hold.
+                let kind = ev["t"].as_str().unwrap_or("<untagged>").to_string();
+                let ev = serde_json::from_value::<CatalogEvent>(ev).with_context(|| {
                     format!(
-                        "malformed modern Created catalog record for shape {id}: original seed/source coverage cannot be guessed"
+                        "malformed {kind} catalog record (eid {eid}). State from an older format \
+                         requires fresh engine storage and a fresh logical replication slot"
                     )
-                } else {
-                    "malformed Seeded catalog record: original seed/source coverage cannot be guessed".to_string()
-                };
-                let ev = match serde_json::from_value::<CatalogEvent>(ev) {
-                    Ok(ev) => ev,
-                    Err(error) if strict_seed || strict_created => {
-                        return Err(anyhow::Error::new(error).context(strict_context));
-                    }
-                    Err(_) => continue,
-                };
+                })?;
                 fold.apply_once(&eid, ev);
             }
             match next {
@@ -1425,7 +1460,7 @@ impl Engine {
             }
             None => None,
         };
-        let num_id: u64 = rec.id.trim_start_matches('s').parse().unwrap_or(0);
+        let num_id = shape_id_num(&rec.id).with_context(|| format!("unparseable shape id '{}'", rec.id))?;
         // Circuit-served restore: re-register with the sequencer, seed=false for plain shapes
         // (the stream is already complete up to the resume offset; dynamic groups re-derive
         // from the router snapshot, which the catch-up replay has brought to the same point).
@@ -1907,8 +1942,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_postgres_record_retires_when_the_relation_oid_changed() {
+        let table = TableRef::parse("public.users").unwrap();
+        let mut event = created_event(table.as_str());
+        event["rec"]["fingerprint"] = serde_json::json!({
+            "columns": [{ "name": "id", "type_oid": 23, "typmod": -1 }],
+            "replident": "f",
+            "pk": ["id"],
+            "relation_oid": 41,
+        });
+        let CatalogEvent::Created { rec, .. } = serde_json::from_value::<CatalogEvent>(event).unwrap() else {
+            panic!("expected Created");
+        };
+        let mut compiled = users_compiled();
+        let current = crate::schema::SchemaFingerprint { relation_oid: 42, ..rec.fingerprint.clone().unwrap() };
+        compiled.get_mut(&table).unwrap().fingerprint = Some(current.clone());
+        let (reason, detail) = unrestorable(&rec, &compiled).unwrap();
+        assert!(matches!(reason, crate::metrics::RestoreRetireReason::Schema));
+        assert!(detail.contains("relation OID changed (41 -> 42)"));
+
+        let mut rec = rec;
+        rec.fingerprint = Some(current);
+        assert!(unrestorable(&rec, &compiled).is_none());
+    }
+
     fn bound(slot: &str, sysid: &str, at: &str) -> CatalogEvent {
         CatalogEvent::SlotBound(crate::engine::epoch::SlotBinding {
+            incarnation: "00000000-0000-4000-8000-000000000001".into(),
             system_identifier: sysid.to_string(),
             timeline_id: 1,
             slot: slot.to_string(),
@@ -1928,6 +1989,43 @@ mod tests {
             fold.apply_once(&eid, ev);
         }
         fold
+    }
+
+    #[test]
+    fn table_admission_replay_boundary_belongs_to_its_physical_wal_lineage() {
+        let table = TableRef::parse("public.users").unwrap();
+        let fence = crate::schema::AdmissionBoundary { lsn: 100, system_identifier: "73".into(), timeline_id: 1 };
+        let mut fold = fold_of(vec![
+            bound("slot", "73", "before admission"),
+            CatalogEvent::TableAdmitted { table: table.clone(), fence: fence.clone() },
+            bound("slot", "73", "same lineage reset"),
+        ]);
+        assert_eq!(fold.table_admissions.get(&table), Some(&fence));
+        let CatalogEvent::SlotBound(mut replacement) = bound("slot", "73", "promoted") else { unreachable!() };
+        replacement.timeline_id = 2;
+        fold.apply(CatalogEvent::SlotBound(replacement));
+        assert!(!fold.table_admissions.contains_key(&table));
+    }
+
+    #[test]
+    fn tracking_witness_replaces_the_previous_selection_and_clears_parked_tables() {
+        let items = TableRef::parse("public.items").unwrap();
+        let members = TableRef::parse("public.members").unwrap();
+        let tracking =
+            |relations| CatalogEvent::TablesTracked { system_identifier: "73".into(), timeline_id: 1, relations };
+        let mut fold = fold_of(vec![
+            bound("slot", "73", "before admission"),
+            tracking([(items.clone(), 10)].into_iter().collect()),
+            CatalogEvent::TableTrackingChanged { table: members.clone(), relation_oid: Some(20) },
+        ]);
+        assert_eq!(fold.tracked_relations.as_ref().unwrap().relations.len(), 2);
+        // The next deployment excludes items, even though its physical table continues to exist.
+        fold.apply(tracking([(members.clone(), 20)].into_iter().collect()));
+        assert!(!fold.tracked_relations.as_ref().unwrap().relations.contains_key(&items));
+        fold.apply(CatalogEvent::TableTrackingChanged { table: members, relation_oid: None });
+        assert!(fold.tracked_relations.as_ref().unwrap().relations.is_empty());
+        fold.apply(bound("slot", "74", "cluster replaced"));
+        assert!(fold.tracked_relations.is_none());
     }
 
     /// The three shape-lifecycle events, with the subscription and lease timestamp ADR-0008 gives
@@ -2145,6 +2243,7 @@ mod tests {
         let json = serde_json::to_value(bound("circuits", "73", "2026-08-21T11:30:00.000Z")).unwrap();
         assert_eq!(json["t"], "slotBound");
         assert_eq!(json["slot"], "circuits");
+        assert_eq!(json["incarnation"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(json["system_identifier"], "73");
         assert_eq!(json["timeline_id"], 1);
         assert_eq!(json["bound_at"], "2026-08-21T11:30:00.000Z");
@@ -2152,6 +2251,24 @@ mod tests {
             CatalogEvent::SlotBound(b) => assert_eq!(b.system_identifier, "73"),
             other => panic!("expected SlotBound, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn catalogs_without_a_replication_incarnation_are_boot_fatal() {
+        let server = FakeDs::start().await;
+        let engine = Engine::new_pg(DsClient::new(server.url()), "postgres://u@127.0.0.1:1/db".into());
+        let mut legacy = serde_json::to_value(bound("circuits", "73", "2026-08-21T11:30:00.000Z")).unwrap();
+        legacy.as_object_mut().unwrap().remove("incarnation");
+        legacy["eid"] = serde_json::json!("legacy");
+        server.serve_page(CATALOG_STREAM, serde_json::json!([legacy]));
+        let Err(error) = engine.fold_catalog().await else {
+            panic!("an incompatible binding was treated as an empty catalog");
+        };
+        assert_eq!(crate::pg::boot_disposition(&error), crate::pg::BootFailure::Fatal);
+        let detail = format!("{error:#}");
+        assert!(detail.contains("missing field `incarnation`"), "{detail}");
+        assert!(detail.contains("fresh engine storage and a fresh logical replication slot"), "{detail}");
+        assert!(server.catalog_events().is_empty());
     }
 
     // --- the writer never drops an event -------------------------------------------------------
@@ -2291,8 +2408,9 @@ mod tests {
             ev["rec"]["stream_path"] = serde_json::json!(format!("shape/{id}"));
             serde_json::from_value::<CatalogEvent>(ev).unwrap()
         };
-        let fold = fold_of(vec![at("s3"), CatalogEvent::Dropped { id: "s3".to_string() }, at("s1")]);
-        assert_eq!(fold.max_shape_id, Some(3));
+        let last = "s9007199254740993-00000000-0000-4000-8000-000000000001";
+        let fold = fold_of(vec![at(last), CatalogEvent::Dropped { id: last.to_string() }, at("s1")]);
+        assert_eq!(fold.max_shape_id, Some(9_007_199_254_740_993));
     }
 
     /// The end-to-end property the fold exists for: a restart must not re-mint an id whose stream is
@@ -2629,7 +2747,7 @@ mod tests {
         for format in [serde_json::json!("v1"), serde_json::json!({}), serde_json::json!(u64::MAX)] {
             let mut malformed = serde_json::to_value(shape("s2", "public.users")).unwrap();
             malformed["delivery_format"] = format;
-            assert_catalog_fold_refuses(malformed, "malformed modern Created catalog record for shape s2").await;
+            assert_catalog_fold_refuses(malformed, "malformed created catalog record").await;
         }
     }
 
@@ -2637,7 +2755,7 @@ mod tests {
     async fn modern_created_malformed_record_refuses_catalog_fold() {
         let mut malformed = serde_json::to_value(shape("s2", "public.users")).unwrap();
         malformed["rec"].as_object_mut().unwrap().remove("stream_path");
-        assert_catalog_fold_refuses(malformed, "malformed modern Created catalog record for shape s2").await;
+        assert_catalog_fold_refuses(malformed, "malformed created catalog record").await;
     }
 
     fn raw_seeded() -> serde_json::Value {

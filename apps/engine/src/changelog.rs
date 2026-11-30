@@ -23,8 +23,8 @@
 //! **Control envelopes are recognised by TYPE, never by position** ([`CONTROL_TYPE`] is
 //! `__circuits.control`, a spelling no Postgres table the engine tracks can produce — the ingestor
 //! stamps a canonical `schema.name`, and `__circuits.*` is refused as a tracked table at the config
-//! boundary). Every reader drops them **unconditionally**, before anything else looks at the batch,
-//! so they can never reach a table executor, an arrangement or a shape stream.
+//! boundary). Readers handle rotation and transaction-end metadata before routing changes.
+//! Control envelopes never reach a table executor, an arrangement or a shape stream.
 //!
 //! That "never by position" is load-bearing, because the pointer is **not** guaranteed to be the
 //! last item in a segment. Rotation appends the pointer and then closes; if the close fails (a
@@ -65,6 +65,8 @@ pub const CONTROL_TYPE: &str = "__circuits.control";
 
 /// `key` / `headers.operation` of the rotation pointer control envelope.
 pub const ROTATED: &str = "rotated";
+
+const COMMIT_END: &str = "commit_end";
 
 /// A position in the segmented change log: which segment, and the opaque durable-streams offset
 /// within it.
@@ -133,6 +135,29 @@ pub fn rotation_envelope(next: u32) -> Envelope {
 /// Is this envelope change-log control metadata (and therefore not data any reader may process)?
 pub fn is_control(env: &Envelope) -> bool {
     env.type_ == CONTROL_TYPE
+}
+
+/// End a partially appended commit whose replay has no remaining tracked changes.
+pub(crate) fn commit_end(lsn: &str, xid: u32, next_ordinal: u64) -> Envelope {
+    Envelope {
+        type_: CONTROL_TYPE.to_string(),
+        key: COMMIT_END.to_string(),
+        value: None,
+        old: None,
+        headers: EnvelopeHeaders {
+            operation: COMMIT_END.to_string(),
+            txid: Some(xid.to_string()),
+            offset: None,
+            lsn: Some(lsn.to_string()),
+            seq: Some(next_ordinal),
+            last: Some(true),
+            schema: None,
+        },
+    }
+}
+
+pub(crate) fn is_commit_end(env: &Envelope) -> bool {
+    is_control(env) && env.headers.operation == COMMIT_END
 }
 
 /// The segment a rotation-pointer envelope points at, if this envelope is one.
@@ -400,16 +425,30 @@ impl ChangeLogWriter {
         }
     }
 
-    /// Rotate now, whatever the policy says — the epoch reset's use (ADR-0006): the segments of the
-    /// epoch that just ended become closed, and therefore deletable, immediately. A segment nothing
-    /// was ever appended to is left alone (there is nothing to release).
-    pub async fn force_rotate(&self) {
-        if self.segment_bytes(self.state.current()) == 0 {
-            return;
+    /// Find a fresh, open segment for an epoch reset. If the preceding close landed but its
+    /// response was lost, follow the now-closed segment before retrying the rotation.
+    pub async fn force_rotate(&self) -> Result<LogPosition> {
+        self.resolve_forward().await?;
+        let current = self.state.current();
+        if self.segment_is_empty(current).await? {
+            return Ok(LogPosition::start_of(current));
         }
-        if let Err(e) = self.rotate().await {
-            tracing::error!("change log: forced rotation failed: {e:#}");
-        }
+        self.rotate().await?;
+        let current = self.state.current();
+        anyhow::ensure!(
+            self.segment_is_empty(current).await?,
+            "change log: {} contains data at the epoch reset boundary",
+            segment_path(current)
+        );
+        Ok(LogPosition::start_of(current))
+    }
+
+    async fn segment_is_empty(&self, segment: u32) -> Result<bool> {
+        let path = segment_path(segment);
+        let head = self.ds.head(&path).await?.with_context(|| format!("missing epoch reset segment {path}"))?;
+        anyhow::ensure!(!head.closed, "change log: epoch reset segment {path} is closed");
+        let tail = head.next_offset.as_deref().with_context(|| format!("missing tail offset of {path}"))?;
+        Ok(crate::ds::replay_offset_bytes(tail)? == 0)
     }
 
     /// The current segment's size: its own tail offset when durable-streams offsets are

@@ -370,6 +370,8 @@ describe("pending payload and dormant replay resource controls", () => {
     await Promise.all(shapes.map(park));
     await pgQuery(h!, "INSERT INTO items SELECT i, i, repeat('d', 4096) FROM generate_series(2, 64) AS i");
     await drainEngine(h!);
+    // Startup recovery also reads the change log. This check counts reads caused by the wakes.
+    const readsBeforeWake = proxy.replayReads();
     proxy.replay(true);
     const reads: Promise<Response>[] = [];
     const touch = (shape: ShapeResp) => fetch(`${h!.engineUrl}/shapes/${shape.shapeId}/rows`);
@@ -381,7 +383,7 @@ describe("pending payload and dormant replay resource controls", () => {
       const admitted = await memory();
       expect(admitted.resources.replay.active).toBe(1);
       expect(admitted.resources.pending.items).toBe(0);
-      expect(proxy.replayReads()).toBe(1);
+      expect(proxy.replayReads() - readsBeforeWake).toBe(1);
       await purge(shapes[1]!);
       await waitFor(
         async () => (await memory()).resources.replay.queued === 1,
@@ -389,11 +391,12 @@ describe("pending payload and dormant replay resource controls", () => {
       );
       await purge(shapes[0]!);
       await waitFor(
-        () => proxy.replayReads() === 2 && proxy.replayHeld() === 1,
+        () => proxy.replayReads() - readsBeforeWake === 2 && proxy.replayHeld() === 1,
         "scanning purge to free the permit for the surviving wake",
       );
     } finally {
       proxy.replay(false);
+      await Promise.allSettled(reads);
     }
     const responses = await Promise.all(reads);
     expect(responses.slice(0, 4).map((response) => response.status)).toEqual([503, 503, 503, 503]);

@@ -161,6 +161,50 @@ afterEach(async () => {
 });
 
 describe("native catalog durability under a durable-streams status failure", () => {
+  it("keeps a timed-out live admission unpublished and includes overlapping writes on retry", async () => {
+    let proxy: CatalogFaultProxy | undefined;
+    h = await bootHarness(schema, {
+      engineEnv: { CIRCUITS_PG_TABLES: "public.*" },
+      wrapEngineDs: async (url) => {
+        proxy = await startCatalogFaultProxy(url);
+        return proxy;
+      },
+    });
+    const harness = h;
+    const existing = await createShape(h, { table: "items" });
+    await pgQuery(h, "CREATE TABLE new_items (id int PRIMARY KEY)");
+    const reload = () => fetch(`${harness.engineUrl}/tables/reload`, { method: "POST" });
+
+    proxy!.failCatalogAppends(true);
+    const pending = reload();
+    // The identity rewrite committed, so the decoder has staged the table and released its
+    // write lock. The catalog still cannot acknowledge its admission.
+    await waitFor(
+      async () =>
+        (await pgQuery(harness, "select relreplident::text as id from pg_class where oid = 'new_items'::regclass"))[0]
+          ?.id === "f",
+      "the admitted table's identity rewrite",
+    );
+    await pgQuery(h, "INSERT INTO new_items VALUES (1); INSERT INTO items VALUES (1, 10)");
+    await drainEngine(h);
+    expect((await foldStream(existing.streamUrl)).has("1")).toBe(true);
+    const timeout = await pending;
+    expect(timeout.status).toBe(503);
+    await timeout.text();
+    const tables = (await (await fetch(`${h.engineUrl}/tables`)).json()) as { tables: { table: string }[] };
+    expect(tables.tables.map(({ table }) => table)).toEqual(["public.items"]);
+
+    await pgQuery(h, "INSERT INTO new_items VALUES (2)");
+    proxy!.failCatalogAppends(false);
+    await waitFor(async () => {
+      const response = await reload();
+      await response.text();
+      return response.ok;
+    }, "the retry to persist admission");
+    const shape = await createShape(h, { table: "new_items" });
+    expect([...(await foldStream(shape.streamUrl)).keys()].sort()).toEqual(["1", "2"]);
+  }, 120000);
+
   it("does not acknowledge a shape whose Created record was rejected by storage", async () => {
     let proxy: CatalogFaultProxy | undefined;
     h = await bootHarness(schema, {

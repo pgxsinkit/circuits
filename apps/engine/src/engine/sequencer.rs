@@ -776,17 +776,14 @@ pub(crate) async fn sequencer_loop(
                     let delivered = rr.envelopes.len();
                     let advanced = rr.next_offset.as_deref().is_some_and(|n| n != pos.offset);
                     if let Some(n) = rr.next_offset { pos.offset = n; }
-                    // Change-log CONTROL envelopes (the rotation pointer, ADR-0006) are routing
-                    // metadata, not data: they are recognised by TYPE and removed here —
-                    // UNCONDITIONALLY, before anything (transaction splitting, the arrangements
-                    // feed, `exec_for`, `process_envelope`) looks at the batch. Not "only when a
-                    // pointer is present": any control envelope, recognised or not, is ours and
-                    // must never be mistaken for a table's change.
+                    // The transaction splitter needs commit-end metadata. Strip all other
+                    // change-log control envelopes before it sees the page, including rotation
+                    // pointers (ADR-0006).
                     let mut envs = rr.envelopes;
                     if let Some(n) = crate::changelog::rotation_target_in(&envs) {
                         rotate_to = Some(n);
                     }
-                    envs.retain(|e| !crate::changelog::is_control(e));
+                    envs.retain(|e| !crate::changelog::is_control(e) || crate::changelog::is_commit_end(e));
                     // Where a failure in THIS page must rewind to, kept separately from `held_from`:
                     // that pin is cleared the moment a held run completes on this page, and a later
                     // transaction failing must still re-read the completed run, whose appends went out
@@ -897,6 +894,9 @@ pub(crate) async fn sequencer_loop(
                             // executor. All arrangement changes remain staged until the final chunk.
                             if let Some(arr) = &arr {
                             for (k, env) in chunk.iter().enumerate() {
+                                if crate::changelog::is_control(env) {
+                                    continue;
+                                }
                                 match stamped_delta_for_arrangements(&tables, arr, &arr_gates, env) {
                                     Ok(Some(d)) => txn_arr_deltas.push(d),
                                     // Not a counted table, an empty delta, fenced out by the seed
@@ -922,6 +922,10 @@ pub(crate) async fn sequencer_loop(
                                 && p <= hw
                             {
                                 tracing::debug!("sequencer: skipping duplicate change at {p:?}");
+                                continue;
+                            }
+                            if crate::changelog::is_commit_end(env) {
+                                if let Some(p) = pos { highwater = Some(p); }
                                 continue;
                             }
                             // Route the envelope to an executor, under THE SCHEMA FENCE (ADR-0010):
@@ -1260,8 +1264,13 @@ pub(crate) fn resolve_exec(execs: &mut HashMap<String, TableExec>, tables: &Shar
             execs.remove(env.type_.as_str());
             // Gone from the shared view in the moment since the fence read it ⇒ the table was dropped
             // or parked; consumed like any change on a table the engine no longer compiles.
-            if exec_for(execs, tables, &env.type_).is_none() {
+            let Some(exec) = exec_for(execs, tables, &env.type_) else {
                 return Resolve::Consume(Consume::TableGone);
+            };
+            if let Some(digest) = stamped_digest(env)
+                && exec.ts.schema_digest != Some(digest)
+            {
+                return Resolve::Consume(Consume::PreDrift(digest));
             }
             Resolve::Ready
         }
@@ -1277,9 +1286,8 @@ pub(crate) enum SchemaFence {
     /// The executor is stale — the SHARED schema is the envelope's, so a drift has swapped it and the
     /// `ResetTable` that drops this executor is still queued. Replace the executor, then decode.
     StaleExec,
-    /// The envelope predates a drift the engine has already resolved (the digest it names is neither
-    /// the executor's nor the current one): its dependent shapes are retired, so it is consumed
-    /// without being decoded.
+    /// The envelope's digest disagrees with the current schema. A drift retired its dependent
+    /// shapes, so it is consumed without being decoded.
     PreDrift(u64),
 }
 
@@ -1287,30 +1295,24 @@ pub(crate) enum SchemaFence {
 /// the executor about to process it was compiled from, `shared` the one the table's CURRENT compiled
 /// schema has.
 ///
-/// Two things are deliberately NOT mismatches. Equal digests — including both absent, which is
-/// library mode — are the ordinary case. And an envelope with NO digest against a table that has one
-/// is decoded as current: it was written by an engine from before the stamp existed, and the safe
-/// direction for an envelope whose provenance is unknown is the loud one (a strict decode that fails
-/// visibly), never a silent skip.
+/// An envelope with no valid stamp is decoded strictly. Library mode writes without a digest, and
+/// an invalid stamp supplies no evidence that the envelope belongs to retired shapes.
 pub(crate) fn schema_fence(env: Option<u64>, exec: Option<u64>, shared: Option<u64>) -> SchemaFence {
     match env {
-        _ if env == exec => SchemaFence::Decode,
         None => SchemaFence::Decode,
-        Some(digest) if Some(digest) == shared => SchemaFence::StaleExec,
-        Some(digest) => SchemaFence::PreDrift(digest),
+        Some(digest) if env != shared => SchemaFence::PreDrift(digest),
+        Some(_) if env != exec => SchemaFence::StaleExec,
+        Some(_) => SchemaFence::Decode,
     }
 }
 
-/// [`schema_fence`] for one envelope of the read page, reading the shared schema view only when the
-/// stamps actually disagree (the steady state is one integer compare on the hot path).
+/// Check a stamped envelope against the shared view even if a stale executor agrees with it.
+/// `ResetTable` can be behind this page.
 fn schema_fence_of(env: &Envelope, execs: &HashMap<String, TableExec>, tables: &SharedTables) -> SchemaFence {
+    let Some(stamped) = stamped_digest(env) else { return SchemaFence::Decode };
     let Some(exec) = execs.get(env.type_.as_str()) else { return SchemaFence::Decode };
-    let stamped = stamped_digest(env);
-    if stamped == exec.ts.schema_digest {
-        return SchemaFence::Decode;
-    }
-    let shared = tables.read().unwrap().get(&exec.ts.table).and_then(|ts| ts.schema_digest);
-    schema_fence(stamped, exec.ts.schema_digest, shared)
+    let shared_digest = tables.read().unwrap().get(&exec.ts.table).and_then(|ts| ts.schema_digest);
+    schema_fence(Some(stamped), exec.ts.schema_digest, shared_digest)
 }
 
 /// The schema digest an envelope carries (ADR-0010), or `None` when it carries none.
@@ -1324,10 +1326,7 @@ fn stamped_digest(env: &Envelope) -> Option<u64> {
 /// this instead of the full fence: they hold one executor's schema and no ability to refresh it, and
 /// an envelope from before a drift belongs to shapes that are already retired either way.
 pub(crate) fn schema_describes(ts: &TableSchema, env: &Envelope) -> bool {
-    match stamped_digest(env) {
-        None => true,
-        Some(digest) => Some(digest) == ts.schema_digest,
-    }
+    stamped_digest(env).is_none_or(|digest| ts.schema_digest == Some(digest))
 }
 
 impl ChangeLogFailure {
@@ -1432,11 +1431,15 @@ async fn prepare_transactions(
             metrics().sequencer_orphan_fragments.fetch_add(1, Ordering::Relaxed);
         } else {
             let rest = envelopes.split_off(lead);
+            // A changed tracked set can leave the last replayed row before the held ordinal.
+            // Its transaction end still applies even when the row itself is a duplicate.
+            let complete = envelopes.last().is_some_and(|env| env.headers.last == Some(true));
             envelopes.retain(|env| match (env.headers.seq, run.last_seq) {
                 (Some(seq), Some(last)) => seq > last,
                 _ => true,
             });
             run = run.append(envelopes).await?;
+            run.complete |= complete;
             envelopes = rest;
             if run.complete {
                 ready.push(run);
@@ -1991,9 +1994,9 @@ pub(crate) async fn process_envelope(
                         continue;
                     }
                     if let Some((hops, ids)) = tr.as_mut() {
-                        let sid = format!("s{}", rs.num_id);
+                        let sid = sid_of_path(&rs.stream_path);
                         hops.push(crate::trace::TraceHop::new(format!("shape:{sid}"), "passed"));
-                        ids.push(sid);
+                        ids.push(sid.to_string());
                     }
                     if let Some(mut e) = absolute_envelope(
                         ts,
@@ -2090,10 +2093,10 @@ pub(crate) async fn process_envelope(
                     let key_json = serde_json::Value::Array(key.0.iter().map(crate::value::Value::to_json).collect());
                     hops.push(crate::trace::TraceHop::routed(node.clone(), key_json));
                 }
-                for num_id in by_shape.keys() {
-                    let sid = format!("s{num_id}");
+                for (path, _, _) in by_shape.values() {
+                    let sid = sid_of_path(path);
                     hops.push(crate::trace::TraceHop::new(format!("shape:{sid}"), "passed"));
-                    ids.push(sid);
+                    ids.push(sid.to_string());
                 }
             }
         }
@@ -2347,6 +2350,20 @@ mod txn_boundary_tests {
     }
 
     #[tokio::test]
+    async fn a_replay_end_marker_completes_a_held_run_even_if_its_row_is_filtered() {
+        let scratch = crate::pending_buffer::tests::Scratch::new();
+        let budget = PendingBudget::new(crate::pending_buffer::PendingBufferConfig {
+            memory_bytes: 0,
+            spill_dir: scratch.path().join("spill"),
+        });
+        let original = prepare_transactions(vec![env("0/20", "2", 1, false)], None, budget.clone()).await.unwrap();
+        let replay = prepare_transactions(vec![env("0/20", "2", 1, true)], original.held, budget).await.unwrap();
+        assert!(replay.held.is_none());
+        let [done] = replay.ready.try_into().ok().unwrap();
+        assert_eq!(drained(done).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn held_spill_filters_only_leading_redelivery_before_the_next_complete_transaction() {
         let scratch = crate::pending_buffer::tests::Scratch::new();
         let budget = PendingBudget::new(crate::pending_buffer::PendingBufferConfig {
@@ -2464,10 +2481,8 @@ mod schema_fence_tests {
         assert_eq!(schema_fence(Some(OLD), Some(ELSEWHERE), Some(CURRENT)), SchemaFence::PreDrift(OLD));
     }
 
-    /// An envelope with NO stamp against a table that HAS a digest — written by an engine from before
-    /// the stamp existed. It is decoded as current: the failure mode of a strict decode is loud, and
-    /// the one outcome the fence exists to prevent is a silent skip. No compatibility branch beyond
-    /// this one line.
+    /// Without a valid stamp the decoder has no evidence that a table's shapes have retired, so a
+    /// strict decode exposes a malformed change instead of silently discarding it.
     #[test]
     fn an_unstamped_envelope_is_decoded_as_current() {
         assert_eq!(schema_fence(None, Some(CURRENT), Some(CURRENT)), SchemaFence::Decode);
@@ -2481,6 +2496,7 @@ mod schema_fence_tests {
                 .collect(),
             replident: REPLICA_IDENTITY_FULL,
             pk: Some(vec!["id".into()]),
+            relation_oid: 42,
         }
     }
 
@@ -2830,7 +2846,7 @@ mod schema_fence_tests {
     /// The live loop's wrapper resolves the same three answers off real state: the executor map for
     /// what a table is compiled under, and the shared view for what it is compiled under NOW.
     #[test]
-    fn the_live_wrapper_reads_the_shared_view_only_when_the_stamps_disagree() {
+    fn the_live_wrapper_checks_the_shared_schema_even_with_a_matching_executor() {
         let old = items(Some(fingerprint(&[("id", 23), ("n", 23)])));
         let new = items(Some(fingerprint(&[("id", 23), ("n", 25)])));
         let old_digest = old.schema_digest.unwrap();
@@ -2844,7 +2860,7 @@ mod schema_fence_tests {
 
         // The executor is the OLD schema; the shared view has already been swapped.
         assert_eq!(schema_fence_of(&env(Some(new_digest)), &execs, &tables), SchemaFence::StaleExec);
-        assert_eq!(schema_fence_of(&env(Some(old_digest)), &execs, &tables), SchemaFence::Decode);
+        assert_eq!(schema_fence_of(&env(Some(old_digest)), &execs, &tables), SchemaFence::PreDrift(old_digest));
         assert_eq!(schema_fence_of(&env(None), &execs, &tables), SchemaFence::Decode);
         // A digest from two schemas ago is neither.
         assert_eq!(schema_fence_of(&env(Some(0xdead_beef)), &execs, &tables), SchemaFence::PreDrift(0xdead_beef));
@@ -2852,6 +2868,25 @@ mod schema_fence_tests {
         let mut other = env(Some(old_digest));
         other.type_ = "public.elsewhere".into();
         assert_eq!(schema_fence_of(&other, &execs, &tables), SchemaFence::Decode);
+    }
+
+    #[test]
+    fn a_replacement_fences_queued_rows_before_the_executor_is_reset() {
+        let old_fp = fingerprint(&[("id", 23), ("n", 23)]);
+        let old_digest = old_fp.digest();
+        let new_fp = SchemaFingerprint { relation_oid: 43, ..old_fp.clone() };
+        let old = items(Some(old_fp));
+        let replacement = items(Some(new_fp));
+        let execs = HashMap::from([(old.table.to_string(), TableExec::new(old.clone()))]);
+        let tables =
+            Arc::new(std::sync::RwLock::new(HashMap::from([(replacement.table.clone(), replacement.clone())])));
+
+        let queued = env(old.schema_digest);
+        assert_eq!(schema_fence_of(&queued, &execs, &tables), SchemaFence::PreDrift(old_digest));
+        assert!(!schema_describes(&replacement, &queued));
+        let current = env(replacement.schema_digest);
+        assert_eq!(schema_fence_of(&current, &execs, &tables), SchemaFence::StaleExec);
+        assert!(schema_describes(&replacement, &current));
     }
 
     /// The activation replay's narrower form of the same rule (one executor, no view to refresh from):

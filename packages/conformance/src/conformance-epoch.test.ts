@@ -16,7 +16,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 
 import type { Schema } from "@circuits/protocol";
 
-import { createShape, foldStream, pgQuery, waitFor } from "./engine-native.js";
+import { createShape, foldStream, pgQuery, type ShapeResp, waitFor } from "./engine-native.js";
 import { bootHarness, type BootOptions, drainEngine, type Harness } from "./harness.js";
 
 const schema: Schema = {
@@ -112,7 +112,7 @@ async function expectRetired(shapeId: string, streamUrl: string): Promise<void> 
 }
 
 /** Create a shape, land a live write on it through replication, and read it back off the stream. */
-async function expectLiveShapeWorks(table: "items" | "other", id: number): Promise<void> {
+async function expectLiveShapeWorks(table: "items" | "other", id: number): Promise<ShapeResp> {
   const shape = await createShape(h!, { table, where: matchAll });
   await pg(`INSERT INTO ${table} (id, n) VALUES ($1, $2)`, [id, id]);
   await drainEngine(h!);
@@ -120,6 +120,7 @@ async function expectLiveShapeWorks(table: "items" | "other", id: number): Promi
     async () => (await foldStream(shape.streamUrl)).has(String(id)),
     `insert ${id} into ${table} to reach a shape created in the new epoch`,
   );
+  return shape;
 }
 
 describe("losing the replication slot ends the epoch (ADR-0004)", () => {
@@ -164,7 +165,9 @@ describe("losing the replication slot ends the epoch (ADR-0004)", () => {
 
     // And the engine is genuinely ingesting again on the new slot.
     expect((await readyStatus()).status).toBe("active");
-    await expectLiveShapeWorks("items", 2);
+    const replacement = await expectLiveShapeWorks("items", 2);
+    expect(replacement.shapeId).not.toBe(items.shapeId);
+    expect(replacement.streamPath).not.toBe(items.streamPath);
   }, 90000);
 
   it("refuse: with RESET_ON_SLOT_LOSS=false the engine fails closed until an operator resets it", async () => {

@@ -34,6 +34,7 @@ pub fn router_with_introspection(engine: Engine, introspection: bool) -> Router 
         .route("/shapes/{id}/log", get(get_shape_log))
         .route("/query", post(query_subset))
         .route("/tables", get(list_tables))
+        .route("/tables/reload", post(reload_tables))
         .route("/tables/{name}/offset", get(table_offset))
         .route("/tables/{name}/families", get(table_families))
         // Table schema (columns + pk), a parameterized single-row INSERT (the visualizer's add-row
@@ -297,6 +298,11 @@ async fn list_tables(State(engine): State<Engine>) -> Json<TablesResp> {
         .map(|table| TableInfo { unresolved: unresolved.contains(&table), table })
         .collect();
     Json(TablesResp { tables })
+}
+
+async fn reload_tables(State(engine): State<Engine>) -> Result<Json<serde_json::Value>, AppError> {
+    let added = engine.reload_tables().await?;
+    Ok(Json(serde_json::json!({ "added": added })))
 }
 
 async fn create_shape(State(engine): State<Engine>, payload: Result<Json<CreateShapeReq>, JsonRejection>) -> Response {
@@ -960,6 +966,7 @@ impl From<anyhow::Error> for AppError {
             || e.downcast_ref::<crate::pg::SnapshotUnsettled>().is_some()
             || e.downcast_ref::<crate::schema::SchemaUnavailable>().is_some()
             || e.downcast_ref::<crate::retention::ReactivationUnavailable>().is_some()
+            || e.downcast_ref::<crate::engine::ReloadUnavailable>().is_some()
         {
             return AppError { status: StatusCode::SERVICE_UNAVAILABLE, msg: format!("{e:#}"), retry_after: Some(1) };
         }
@@ -981,6 +988,7 @@ impl From<anyhow::Error> for AppError {
             // epoch reset refused on an intact epoch — valid on its face, in conflict with how this
             // engine runs, and not something a retry changes.
             || e.downcast_ref::<crate::engine::SchemaIsPostgres>().is_some()
+            || e.downcast_ref::<crate::engine::ReloadConflict>().is_some()
         {
             StatusCode::CONFLICT
         } else if e.downcast_ref::<crate::retention::ShapeReplayRetired>().is_some() {

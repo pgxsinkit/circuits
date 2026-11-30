@@ -150,6 +150,20 @@ impl Engine {
         format!("{MINTED_SUB_PREFIX}{}-{n}", self.sub_nonce)
     }
 
+    /// Qualify Postgres shape ids with the durable epoch so rebuilding the catalog also
+    /// changes the stream paths against which clients save their offsets.
+    fn mint_shape_id(&self, st: &mut EngineState) -> Result<(u64, String)> {
+        let num_id = st.next_shape_id;
+        let id = if self.pg_url.is_some() {
+            let binding = self.epoch_binding().context("Postgres shape creation requires a bound replication epoch")?;
+            format!("s{num_id}-{}", binding.incarnation)
+        } else {
+            format!("s{num_id}")
+        };
+        st.next_shape_id += 1;
+        Ok((num_id, id))
+    }
+
     async fn create_shape_once(
         &self,
         table: &TableRef,
@@ -295,9 +309,7 @@ impl Engine {
         // OTHER shape as well (the join path checked it against the one it was joining).
         ensure_subscription_free(&st, sub, "")?;
 
-        let num_id = st.next_shape_id;
-        let id = format!("s{num_id}");
-        st.next_shape_id += 1;
+        let (num_id, id) = self.mint_shape_id(&mut st)?;
         let stream_path = format!("shape/{id}");
         // NOTE: the stream itself is created AFTER the state lock is released (per path below):
         // the PUT is a storage round-trip with a durability fsync, and holding the global lock
@@ -703,9 +715,7 @@ impl Engine {
 
         let pred = Arc::new(CompiledPredicate::compile_opt(where_.as_ref(), &ts)?);
 
-        let num_id = st.next_shape_id;
-        let id = format!("s{num_id}");
-        st.next_shape_id += 1;
+        let (num_id, id) = self.mint_shape_id(&mut st)?;
         let stream_path = format!("shape/{id}");
         self.ds.ensure_stream(&stream_path).await?;
 
@@ -1375,7 +1385,7 @@ impl Engine {
             let ts = st.tables.get(&rec.table).cloned().with_context(|| format!("unknown table '{}'", rec.table))?;
             let pred = Arc::new(CompiledPredicate::compile_opt(rec.where_json.as_ref(), &ts)?);
             let out_cols = resolve_columns(&ts, rec.columns.clone())?;
-            let num_id: u64 = id.strip_prefix('s').and_then(|n| n.parse().ok()).context("unparseable shape id")?;
+            let num_id = shape_id_num(id).with_context(|| format!("unparseable shape id '{id}'"))?;
             let cmd_tx = self.ensure_sequencer(&mut st).cmd_tx.clone();
             (rec, ts, pred, out_cols, num_id, cmd_tx, gens)
         };

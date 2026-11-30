@@ -14,7 +14,8 @@
 
 import { afterEach, describe, expect, it } from "bun:test";
 
-import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
+import { type Row, type Schema, type StreamEnvelope, tableDDL } from "@circuits/protocol";
+import pgpkg from "pg";
 
 import { createShape, foldStream, pgQuery, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";
@@ -233,6 +234,109 @@ describe("schema drift retires every dependent of the affected table (ADR-0005)"
     const fresh = await createShape(h!, { table: "items", where: matchAll });
     expect(await foldStream(fresh.streamUrl)).toHaveProperty("size", 1);
     expect((await foldStream(fresh.streamUrl)).get("1")).toMatchObject({ extra: null });
+  }, 120000);
+
+  for (const detection of ["pgoutput", "reconciler", "restore"] as const) {
+    it(`retires a same-schema replacement through ${detection}`, async () => {
+      await boot(detection === "reconciler" ? { CIRCUITS_SCHEMA_RECONCILE_SECS: "1" } : {});
+      await pg("INSERT INTO items (id, n, label) VALUES (1, 10, 'old')");
+      await pg("INSERT INTO other (id, n) VALUES (1, 10), (2, 20), (3, 30)");
+      await drainEngine(h!);
+
+      const items = await createShape(h!, { table: "items", where: matchAll });
+      const other = await createShape(h!, { table: "other", where: matchAll });
+      const where = { col: "n", in: { table: "items", project: "n", where: matchAll } };
+      const dependent = await createShape(h!, { table: "other", where });
+      expect([...(await foldStream(items.streamUrl)).keys()]).toEqual(["1"]);
+      expect([...(await foldStream(dependent.streamUrl)).keys()]).toEqual(["1"]);
+
+      await pg(`
+        DROP TABLE items;
+        ${tableDDL("items", schema.tables.items!)};
+        ALTER TABLE items REPLICA IDENTITY FULL;
+        ${detection === "pgoutput" ? "INSERT INTO items VALUES (2, 20, 'replacement');" : ""}
+      `);
+      if (detection === "restore") await h!.restartEngine();
+      await drainEngine(h!);
+
+      await waitRetired(items.shapeId, items.streamUrl);
+      await waitRetired(dependent.shapeId, dependent.streamUrl);
+      await waitFor(async () => {
+        const response = await fetch(`${h!.dsUrl}/meta/catalog?offset=-1`);
+        if (!response.ok) throw new Error(`GET meta/catalog -> ${response.status}`);
+        const events = (await response.json()) as { t: string; id?: string }[];
+        return [items.shapeId, dependent.shapeId].every((id) => {
+          const dropped = events.findIndex((event) => event.id === id && event.t === "dropped");
+          const retired = events.findIndex((event) => event.id === id && event.t === "retired");
+          return dropped >= 0 && retired > dropped;
+        });
+      }, "both retirement intents and completions to be durable");
+      await expectOtherStillLive(other.streamUrl, 4);
+
+      if (detection !== "pgoutput") await pg("INSERT INTO items VALUES (2, 20, 'replacement')");
+      await drainEngine(h!);
+      const fresh = await createShape(h!, { table: "items", where: matchAll });
+      const freshDependent = await createShape(h!, { table: "other", where });
+      expect(fresh.shapeId).not.toBe(items.shapeId);
+      expect(freshDependent.shapeId).not.toBe(dependent.shapeId);
+      expect([...(await foldStream(fresh.streamUrl)).keys()]).toEqual(["2"]);
+      expect([...(await foldStream(freshDependent.streamUrl)).keys()]).toEqual(["2"]);
+
+      await pg("INSERT INTO items VALUES (3, 30, 'live')");
+      await drainEngine(h!);
+      expect([...(await foldStream(fresh.streamUrl)).keys()].sort()).toEqual(["2", "3"]);
+      expect([...(await foldStream(freshDependent.streamUrl)).keys()].sort()).toEqual(["2", "3"]);
+    }, 120000);
+  }
+
+  it("leaves an unpublished replacement untracked when the reconciler detects it first", async () => {
+    h = await bootHarness(schema, {
+      engineEnv: { CIRCUITS_SCHEMA_RECONCILE_SECS: "1" },
+      beforeEngine: async ({ pgUrl, slot }) => {
+        const client = new pgpkg.Client({ connectionString: pgUrl });
+        await client.connect();
+        try {
+          await client.query(`CREATE PUBLICATION ${slot}_pub FOR TABLE items, other, __el_sync`);
+        } finally {
+          await client.end();
+        }
+      },
+    });
+    await pg("INSERT INTO items VALUES (1, 10, 'old')");
+    await drainEngine(h);
+    const old = await createShape(h, { table: "items" });
+    const other = await createShape(h, { table: "other" });
+
+    // The custom publication follows the old relation OID. No Relation for the replacement
+    // arrives, and no caller reloads the tables until the periodic reconciler has acted.
+    await pg(`
+      DROP TABLE items;
+      ${tableDDL("items", schema.tables.items!)};
+      ALTER TABLE items REPLICA IDENTITY FULL;
+      INSERT INTO items VALUES (2, 20, 'replacement');
+    `);
+    await waitRetired(old.shapeId, old.streamUrl);
+    await waitFor(async () => {
+      const response = await fetch(`${h!.engineUrl}/table/items/schema`);
+      await response.text();
+      return response.status === 404;
+    }, "the unpublished replacement to be untracked");
+    await expectOtherStillLive(other.streamUrl, 1);
+    const reload = () => fetch(`${h!.engineUrl}/tables/reload`, { method: "POST" });
+    const refused = await reload();
+    expect(refused.status).toBe(409);
+    expect(await refused.text()).toContain("must publish all rows and changes");
+
+    await pg(`ALTER PUBLICATION ${h.slot}_pub ADD TABLE items`);
+    const accepted = await reload();
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toEqual({ added: ["public.items"] });
+    const fresh = await createShape(h, { table: "items" });
+    expect(fresh.shapeId).not.toBe(old.shapeId);
+    expect([...(await foldStream(fresh.streamUrl)).keys()]).toEqual(["2"]);
+    await pg("INSERT INTO items VALUES (3, 30, 'live')");
+    await drainEngine(h);
+    expect([...(await foldStream(fresh.streamUrl)).keys()].sort()).toEqual(["2", "3"]);
   }, 120000);
 
   // DDL applied while the engine is DOWN is seen by nothing on the live path — no `Relation`

@@ -27,9 +27,9 @@
 //! purged because a transaction was large — the ADR is explicit that transaction size must never
 //! cost a shape its stream.
 //!
-//! **`seq` and the transaction-end marker are assigned by the drain**, not by the buffer: `seq` is
-//! the running index over the whole transaction, so it stays contiguous `0..n` *across* chunk
-//! boundaries, and `headers.last = Some(true)` is set on the final envelope of the final chunk (and
+//! **`seq` is assigned in the ingestor before filtering by tracked relation**. It can have gaps,
+//! and survives spill and chunk boundaries. The drain sets `headers.last = Some(true)` on the final
+//! envelope of the final chunk (and
 //! on the only envelope of a one-chunk commit, so the rule is uniform). The sequencer needs both:
 //! `(lsn, seq)` is its de-duplication key, and `last` is what tells it a `(txid, lsn)` run is
 //! complete — without it, chunk 1 of a large commit would look like a whole transaction and be
@@ -65,10 +65,10 @@ pub const DS_MAX_BODY_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Upper bound on the bytes stamping adds to one serialized envelope, used when packing chunks so
 /// the POST body that `DsClient` builds from a chunk is still within the budget:
-/// `,"txid":"4294967295"` (20) + `,"lsn":"FFFFFFFF/FFFFFFFF"` (26) + `,"seq":18446744073709551615`
-/// (27) + `,"last":true` (12) = 85, rounded up for headroom. Over-counting only makes chunks
+/// `,"txid":"4294967295"` (20) + `,"lsn":"FFFFFFFF/FFFFFFFF"` (26) + `,"last":true` (12) = 58,
+/// rounded up for headroom. The buffered envelope already includes `seq`. Over-counting only makes chunks
 /// slightly smaller.
-const STAMP_BYTES: u64 = 96;
+const STAMP_BYTES: u64 = 64;
 
 /// Prefix of a spill file's name. The `<xid>-<pid>` suffix makes it unique: protocol v1 delivers
 /// transactions serially, so one process has at most one buffered transaction at a time.
@@ -197,9 +197,8 @@ fn bytes_var(get: impl Fn(&str) -> Option<String>, name: &str, default: u64) -> 
     raw.parse::<u64>().with_context(|| format!("{name}='{raw}' is not a byte count (a plain non-negative integer)"))
 }
 
-/// The transaction-level values every envelope of a commit is stamped with. `seq` and the
-/// transaction-end marker are NOT here: the drain assigns `seq` as the running index over the whole
-/// transaction and sets `last` on the final envelope, so both stay right across chunk boundaries.
+/// The transaction-level values every envelope of a commit is stamped with. The drain preserves
+/// each envelope's source `seq` and sets `last` on the final envelope.
 #[derive(Clone, Debug)]
 pub struct Stamp {
     /// The transaction's COMMIT LSN (not the per-change record LSN).
@@ -285,13 +284,14 @@ impl TxnBuffer {
         self.sync = Some(n);
     }
 
-    /// Buffer one decoded change.
+    /// Buffer one decoded change at its source ordinal.
     ///
     /// Nothing is serialized here while the transaction fits in memory — an ordinary commit costs
     /// exactly what it did before ADR-0003. An I/O failure on the spill file propagates: the
     /// ingestor tears the connection down unacknowledged and Postgres re-delivers the whole
     /// transaction.
-    pub fn push(&mut self, env: Envelope) -> Result<()> {
+    pub fn push(&mut self, mut env: Envelope, seq: u64) -> Result<()> {
+        env.headers.seq = Some(seq);
         let bytes = envelope_memory_bytes(&env);
         self.count += 1;
         self.buffered_bytes += bytes;
@@ -367,7 +367,7 @@ impl TxnBuffer {
     }
 
     /// Start streaming the transaction out for its commit: envelopes in order, each stamped with
-    /// `stamp` plus its running `seq`, the last of them additionally marked `last: true`, packed
+    /// `stamp`, the last of them additionally marked `last: true`, packed
     /// into chunks whose request body stays inside `CIRCUITS_CHANGES_APPEND_BYTES`.
     ///
     /// The caller appends each chunk to the CURRENT segment **in order** and acknowledges the slot
@@ -386,7 +386,7 @@ impl TxnBuffer {
             }
         };
         let budget = self.cfg.append_bytes;
-        Ok(TxnDrain { buf: self, idx: 0, reader, stamp, seq: 0, budget, pending: None, exhausted: false })
+        Ok(TxnDrain { buf: self, idx: 0, reader, stamp, budget, pending: None, exhausted: false })
     }
 }
 
@@ -442,8 +442,6 @@ pub struct TxnDrain<'a> {
     /// Reader over the spill file, when there is one.
     reader: Option<BufReader<std::fs::File>>,
     stamp: Stamp,
-    /// The running position within the transaction — the `seq` the sequencer de-duplicates on.
-    seq: u64,
     budget: u64,
     /// The envelope that did not fit the chunk just closed, carried into the next one.
     pending: Option<(Envelope, u64)>,
@@ -524,8 +522,6 @@ impl TxnDrain<'_> {
         };
         env.headers.lsn = Some(self.stamp.lsn.clone());
         env.headers.txid = Some(self.stamp.txid.clone());
-        env.headers.seq = Some(self.seq);
-        self.seq += 1;
         Ok(Some((env, len)))
     }
 
@@ -678,7 +674,7 @@ mod tests {
                 txid: None,
                 offset: None,
                 lsn: None,
-                seq: None,
+                seq: Some(0),
                 last: None,
                 schema: None,
             },
@@ -728,7 +724,7 @@ mod tests {
         let mut buf = TxnBuffer::new(7, cfg(dir.path(), 512, 1 << 20));
         let mut spilled_after = None;
         for i in 0..40 {
-            buf.push(env_of(&format!("k{i}"), 32)).unwrap();
+            buf.push(env_of(&format!("k{i}"), 32), buf.len()).unwrap();
             if buf.spilled() && spilled_after.is_none() {
                 spilled_after = Some(i);
             }
@@ -752,14 +748,14 @@ mod tests {
     }
 
     /// Order survives the memory→file boundary: the envelopes buffered before the crossing come out
-    /// before the ones written straight to the file, and `seq` is contiguous 0..n across chunks.
+    /// before the ones written straight to the file, and gaps from filtered rows survive chunking.
     #[test]
     fn order_and_seq_survive_the_spill_and_the_chunking() {
         let dir = Scratch::new("order");
         // 512-byte cap and a 900-byte append budget: several chunks, and a spill part-way.
         let mut buf = TxnBuffer::new(9, cfg(dir.path(), 512, 900));
         for i in 0..50 {
-            buf.push(env_of(&format!("k{i:03}"), 40)).unwrap();
+            buf.push(env_of(&format!("k{i:03}"), 40), i * 2 + 1).unwrap();
         }
         assert!(buf.spilled());
         let chunks = drain_all(&mut buf);
@@ -768,7 +764,7 @@ mod tests {
         assert_eq!(flat.len(), 50);
         for (i, env) in flat.iter().enumerate() {
             assert_eq!(env.key, format!("k{i:03}"), "transaction order is preserved");
-            assert_eq!(env.headers.seq, Some(i as u64), "seq is the running index over the whole transaction");
+            assert_eq!(env.headers.seq, Some(i as u64 * 2 + 1), "preserve the source ordinal");
             assert_eq!(env.headers.lsn.as_deref(), Some("0/1A2B3C4"));
             assert_eq!(env.headers.txid.as_deref(), Some("4242"));
         }
@@ -780,7 +776,7 @@ mod tests {
         let dir = Scratch::new("nospill");
         let mut buf = TxnBuffer::new(11, cfg(dir.path(), 0, 900));
         for i in 0..30 {
-            buf.push(env_of(&format!("k{i:03}"), 40)).unwrap();
+            buf.push(env_of(&format!("k{i:03}"), 40), buf.len()).unwrap();
         }
         assert!(!buf.spilled(), "TXN_MEMORY_BYTES=0 never spills");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "and writes nothing to disk");
@@ -802,7 +798,7 @@ mod tests {
         const BUDGET: u64 = 1500;
         let mut buf = TxnBuffer::new(13, cfg(dir.path(), 400, BUDGET));
         for i in 0..60 {
-            buf.push(env_of(&format!("k{i:03}"), 60)).unwrap();
+            buf.push(env_of(&format!("k{i:03}"), 60), buf.len()).unwrap();
         }
         let chunks = drain_all(&mut buf);
         assert!(chunks.len() > 1);
@@ -817,9 +813,9 @@ mod tests {
     fn an_oversized_envelope_becomes_its_own_chunk() {
         let dir = Scratch::new("oversized");
         let mut buf = TxnBuffer::new(15, cfg(dir.path(), 0, 200));
-        buf.push(env_of("small-a", 4)).unwrap();
-        buf.push(env_of("huge", 4000)).unwrap();
-        buf.push(env_of("small-b", 4)).unwrap();
+        buf.push(env_of("small-a", 4), buf.len()).unwrap();
+        buf.push(env_of("huge", 4000), buf.len()).unwrap();
+        buf.push(env_of("small-b", 4), buf.len()).unwrap();
         let chunks = drain_all(&mut buf);
         assert_eq!(chunks.len(), 3, "each envelope is over the 200-byte budget on its own");
         assert_eq!(chunks[1].len(), 1);
@@ -837,7 +833,7 @@ mod tests {
         let dir = Scratch::new("marker");
         let mut buf = TxnBuffer::new(23, cfg(dir.path(), 400, 900));
         for i in 0..40 {
-            buf.push(env_of(&format!("k{i:03}"), 40)).unwrap();
+            buf.push(env_of(&format!("k{i:03}"), 40), buf.len()).unwrap();
         }
         let chunks = drain_all(&mut buf);
         assert!(chunks.len() > 1, "several chunks");
@@ -860,7 +856,7 @@ mod tests {
     fn a_single_chunk_commit_is_marked_as_well() {
         let dir = Scratch::new("marker-one");
         let mut buf = TxnBuffer::new(25, cfg(dir.path(), 0, 1 << 20));
-        buf.push(env_of("only", 8)).unwrap();
+        buf.push(env_of("only", 8), buf.len()).unwrap();
         let chunks = drain_all(&mut buf);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0][0].headers.last, Some(true));
@@ -878,8 +874,8 @@ mod tests {
         let one = serialized_len(&env_of("a", 8)).unwrap();
         let budget = 2 + 2 * (one + STAMP_BYTES) + 1;
         let mut buf = TxnBuffer::new(27, cfg(dir.path(), 0, budget));
-        buf.push(env_of("a", 8)).unwrap();
-        buf.push(env_of("b", 8)).unwrap();
+        buf.push(env_of("a", 8), buf.len()).unwrap();
+        buf.push(env_of("b", 8), buf.len()).unwrap();
         let mut drain = buf.drain(Stamp { lsn: "0/1".into(), txid: "27".into() }).unwrap();
         let first = drain.next_chunk().unwrap().expect("a chunk");
         assert_eq!(first.len(), 2, "both fit — exactly");
@@ -890,8 +886,8 @@ mod tests {
         // One byte less and they do NOT both fit: the split is real, and only the second chunk is
         // marked.
         let mut buf = TxnBuffer::new(28, cfg(dir.path(), 0, budget - 1));
-        buf.push(env_of("a", 8)).unwrap();
-        buf.push(env_of("b", 8)).unwrap();
+        buf.push(env_of("a", 8), buf.len()).unwrap();
+        buf.push(env_of("b", 8), buf.len()).unwrap();
         let chunks = drain_all(&mut buf);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0][0].headers.last, None);
@@ -915,7 +911,7 @@ mod tests {
         let path = {
             let mut buf = TxnBuffer::new(19, cfg(dir.path(), 128, 1 << 20));
             for i in 0..10 {
-                buf.push(env_of(&format!("k{i}"), 32)).unwrap();
+                buf.push(env_of(&format!("k{i}"), 32), buf.len()).unwrap();
             }
             let path = buf.spill_path().expect("spilled").to_path_buf();
             assert!(path.exists());
@@ -958,7 +954,7 @@ mod tests {
         let dir = Scratch::new("sweep-live");
         let mut buf = TxnBuffer::new(88, cfg(dir.path(), 128, 1 << 20));
         for i in 0..8 {
-            buf.push(env_of(&format!("k{i}"), 32)).unwrap();
+            buf.push(env_of(&format!("k{i}"), 32), buf.len()).unwrap();
         }
         let live = buf.spill_path().expect("spilled").to_path_buf();
         assert_eq!(sweep_spill_dir_except(dir.path(), std::slice::from_ref(&live)), 0);
@@ -991,7 +987,7 @@ mod tests {
         let dir = base.path().join("nested");
         let mut buf = TxnBuffer::new(21, cfg(&dir, 128, 1 << 20));
         for i in 0..8 {
-            buf.push(env_of(&format!("k{i}"), 32)).unwrap();
+            buf.push(env_of(&format!("k{i}"), 32), buf.len()).unwrap();
         }
         let path = buf.spill_path().expect("spilled").to_path_buf();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);

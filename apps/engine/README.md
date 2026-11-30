@@ -211,6 +211,7 @@ streams therefore destroys nothing a restart would have kept.
 | `POST /query`                                                                      | one-shot subset query: `SELECT … ORDER BY … LIMIT/OFFSET` + snapshot LSN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `GET /trace`                                                                       | SSE: per-envelope pipeline traces (hops + outcomes) and `shapeAdded`/`shapeDropped` lifecycle events; lossy by design, zero cost with no subscribers                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `GET /tables`                                                                      | every tracked table + its schema-drift `unresolved` flag                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `POST /tables/reload`                                                              | admit eligible new tables under the boot selectors in Postgres mode and return their canonical names in `added`                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `GET /tables/{name}/offset` · `GET /tables/{name}/families`                        | sequencer position in the change log (`{segment, path, offset}` — compare `(segment, offset)`, never the offset alone) / routing-family stats                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `GET /subqueries` · `GET /graph` · `GET /graph/node?sig=…`                         | shared-node stats, pipeline graph, one node's live index                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `GET /replication/lsn`                                                             | ingestor LSN + sync status + `pendingFlips` / `flipFailures` (the convergence barrier) + the `epoch` object (slot binding + `state`/`reason`) + `changes` (the current change-log segment and the ingestor's tail offset in it)                                                                                                                                                                                                                                                                                                                                                        |
@@ -624,9 +625,10 @@ memory costs. **Transaction size never invalidates anything** — there is no fa
 branch, no shape is retired and nothing is purged for being big. The spill directory is probed at
 boot; an unwritable one refuses the boot rather than failing every large commit.
 
-At the commit the transaction is streamed back out in order, stamped with `(lsn, txid, seq)` (`seq`
-contiguous `0..n` across every chunk), and appended in chunks of at most
-`CIRCUITS_CHANGES_APPEND_BYTES` to the segment that was current when the commit began. The
+At commit the transaction is streamed back out in order, stamped with `(lsn, txid, seq)`,
+and appended in chunks. `seq` counts published row messages before table filtering, so it stays
+stable across chunks and restarts and may contain gaps. The ingestor writes to the segment
+that was current when the commit began, using the `CIRCUITS_CHANGES_APPEND_BYTES` chunk budget. The
 slot is acknowledged — and `GET /replication/lsn` advanced, and the drain barrier's sentinel
 released — **only after the last chunk has landed**; a failure on any chunk tears the connection down
 unacknowledged, so Postgres re-delivers the whole transaction and the sequencer's `(lsn, seq)`
@@ -722,8 +724,18 @@ reads `pg_publication.pubgencols` (PG18+) so that **stored generated columns** a
 schema fingerprint exactly when the publication publishes them. The engine's own `<slot>_pub` is
 `FOR ALL TABLES`, which satisfies both.
 
-A table that is **dropped** has its dependents retired and is untracked; a table re-created under the
-same name is not synced again until the engine restarts (same as adding a table).
+**Adding a table.** `POST /tables/reload` re-evaluates the configured `CIRCUITS_PG_TABLES` selectors
+in Postgres mode and returns `{"added":["public.table_name"]}`. Tables must be ordinary permanent
+tables with a primary key. The publication must include each table with all rows and columns and
+all insert, update, delete and truncate operations. The reload sets `REPLICA IDENTITY FULL` when
+needed and uses the ordinary serving path. A repeat after success returns an empty `added` list.
+A `503` reports a transient lock, storage or epoch condition. A `409` reports an incompatible
+table or publication. A failed reload can follow successful admissions of earlier tables.
+
+The reload also checks for dropped tables and same-name replacements. It retires their existing
+dependents before admitting a replacement. For a replacement with an existing counts pipeline, the
+engine exits `75` so it can reseed on restart. A table outside the configured selectors requires a
+configuration change and restart.
 
 ## Replication slot and epochs
 
