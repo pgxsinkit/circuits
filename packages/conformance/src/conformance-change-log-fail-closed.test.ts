@@ -19,10 +19,10 @@
 // Both are driven from outside the engine: SQL, an HTTP proxy in front of durable-streams that holds
 // the sequencer's change-log reads, a raw append to the change log, and the engine's own HTTP surface.
 
+import { afterEach, describe, expect, it } from "bun:test";
 import { createServer, request } from "node:http";
 
 import type { Row, Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery, sleep, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";

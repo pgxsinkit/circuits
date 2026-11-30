@@ -1,9 +1,9 @@
+import { afterEach, describe, expect, it } from "bun:test";
 // Losing an old change-log segment makes a retained shape unresumable. A provisional joining
 // subscription cannot veto its retirement, and a proxy's false status cannot prove real loss.
 import { createServer, request } from "node:http";
 
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery, type ShapeResp, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";
@@ -225,7 +225,7 @@ describe("a dormant shape's missing replay segment", () => {
     expect(resume.segment).toBe(0);
     const closed = await fetch(`${h!.dsUrl}/changes/0`, { method: "HEAD" });
     expect(closed.headers.get("stream-closed")).toBe("true");
-    expect(resume.offset).toBe(closed.headers.get("stream-next-offset"));
+    expect(resume.offset).toBe(closed.headers.get("stream-next-offset")!);
     // The replay cursor is after the pointer, so it must derive changes/1 from the closed
     // tail. Let the live sequencer advance, then rotate again and checkpoint beyond changes/1.
     proxy.holdClosedTail();

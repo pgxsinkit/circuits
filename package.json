@@ -15,22 +15,23 @@
     "durable-streams:build": "bash scripts/with-toolchain.sh cargo build -p durable-streams",
     "engine:build": "bash scripts/with-toolchain.sh cargo build -p circuits-engine",
     "engine:test": "bash scripts/with-toolchain.sh cargo test -p circuits-engine",
-    "format": "bun fmt --no-script --config .oxfmtrc.jsonc --check . && bash scripts/with-toolchain.sh cargo fmt --check",
-    "format:write": "bun fmt --no-script --config .oxfmtrc.jsonc --write . && bash scripts/with-toolchain.sh cargo fmt",
-    "lint": "oxlint -c .oxlintrc.jsonc . && bash scripts/with-toolchain.sh cargo clippy -p durable-streams --profile release-durable-streams --all-targets -- -D warnings && bash scripts/with-toolchain.sh cargo clippy -p circuits-engine --all-targets -- -D warnings",
-    "lint:fix": "oxlint --fix -c .oxlintrc.jsonc .",
+    "format": "bun fmt --no-script --check . && bash scripts/with-toolchain.sh cargo fmt --check",
+    "format:write": "bun fmt --no-script . && bash scripts/with-toolchain.sh cargo fmt",
+    "lint": "bun lint --no-script . && bash scripts/with-toolchain.sh cargo clippy -p durable-streams --profile release-durable-streams --all-targets -- -D warnings && bash scripts/with-toolchain.sh cargo clippy -p circuits-engine --all-targets -- -D warnings",
+    "lint:fix": "bun lint --no-script --fix .",
     "loop": "bash scripts/with-toolchain.sh bash scripts/conformance-loop.sh",
     "prepare": "git config core.hooksPath .githooks || true",
     "test": "bun run engine:test && bun run test:durable-streams && bun run test:unit:ts",
-    "test:conformance": "bash scripts/with-toolchain.sh vitest run packages/conformance",
+    "test:conformance": "bash scripts/with-toolchain.sh bun scripts/test.ts all packages/conformance",
     "test:durable-streams": "bash scripts/with-toolchain.sh cargo test -p durable-streams",
     "test:durable-streams:conformance": "bun run durable-streams:build --profile release-durable-streams && bun run --cwd apps/durable-streams test:conformance",
-    "test:fuzz": "bash scripts/with-toolchain.sh vitest run packages/conformance/src/conformance-fuzz.test.ts",
+    "test:fuzz": "bash scripts/with-toolchain.sh bun scripts/test.ts integration packages/conformance/src/conformance-fuzz.test.ts",
     "test:images": "bun scripts/qualify-images.ts",
     "test:integration": "bun run test:integration:harness && bun run test:durable-streams:conformance",
-    "test:integration:harness": "bash scripts/with-toolchain.sh vitest run --project integration",
-    "test:unit:ts": "bash scripts/with-toolchain.sh vitest run --project unit",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test:integration:harness": "bash scripts/with-toolchain.sh bun scripts/test.ts integration",
+    "test:ts": "bash scripts/with-toolchain.sh bun scripts/test.ts all",
+    "test:unit:ts": "bash scripts/with-toolchain.sh bun scripts/test.ts unit",
+    "typecheck": "bun check --no-script -p tsconfig.json",
     "validate": "bun scripts/validate.ts commit",
     "validate:full": "bun scripts/validate.ts full",
     "validate:harness": "bun scripts/validate.ts harness",
@@ -41,15 +42,11 @@
   },
   "devDependencies": {
     "@types/node": "26.6.11",
-    "oxlint": "1.95.0",
-    "oxlint-tsgolint": "7.0.2009",
-    "tsx": "4.23.15",
-    "typescript": "7.0.2",
-    "vitest": "5.1.2"
+    "bun-types": "1.4.5-canary.20261129T141056"
   },
   "overrides": {
     "@durable-streams/server-conformance-tests@0.3.7": {
-      "vitest": "$vitest"
+      "vitest": "5.1.2"
     }
   },
   "engines": {

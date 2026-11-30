@@ -8,7 +8,7 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "bun --cwd ../.. run test:ts packages/oracle"
   },
   "dependencies": {
     "@circuits/protocol": "workspace:*",

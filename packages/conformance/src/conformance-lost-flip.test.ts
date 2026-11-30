@@ -11,8 +11,9 @@
 // `ACCESS EXCLUSIVE` lock and terminating the blocked backend (`pg_terminate_backend`), which is what a
 // connection reset, a failover, or a statement timeout looks like from the engine's side.
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Schema } from "@circuits/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createShape, lockTable, lockWaiters, pgQuery, streamKeys, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";

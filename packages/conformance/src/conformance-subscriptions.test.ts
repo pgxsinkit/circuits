@@ -4,10 +4,10 @@
 // window. These tests drive the engine's own routes — `POST /shapes`, `GET /shapes/{id}`,
 // `DELETE /shapes/{id}?subscription=…` — plus a process restart. No client, no engine internals.
 
+import { afterEach, describe, expect, it } from "bun:test";
 import { createServer, request } from "node:http";
 
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, waitFor } from "./engine-native.js";
 import { bootHarness, type Harness } from "./harness.js";

@@ -61,16 +61,19 @@ use `scripts/with-toolchain.sh` (`mise exec` when available, bare cargo in CI). 
 directly from an unactivated shell, use `mise exec -- cargo …`.
 
 Scripts are check-default; only `format:write` and `lint:fix` mutate files.
+Run checks through `mise exec -- bun run <script>` to select Bun canary. `bunfig.toml` owns lint,
+format and test settings. The `bun-types` canary supplies types for the native test APIs used here.
+Pass file filters to a test lane directly; pass native test flags after `--`.
 
 ```bash
 bun run validate                         # pre-commit: format + typecheck + lint + unit tests
 bun run validate:full                    # shared CI lanes, five release storage configurations and candidate-image test
 bun run format                           # Bun format check + cargo fmt --check
 bun run format:write                     # apply both formatters
-bun run lint                             # type-aware oxlint + clippy -D warnings for both crates
-bun run lint:fix                          # oxlint --fix
+bun run lint                             # native type-aware Bun lint + clippy -D warnings for both crates
+bun run lint:fix                          # Bun lint --fix
 bun run typecheck                        # whole TS workspace and tests; no PG or engine required
-bun run test                             # both crates' Rust tests + vitest unit; no PG
+bun run test                             # both crates' Rust tests + Bun TypeScript unit tests; no PG
 bun run test:integration                 # engine conformance harness + log-server protocol suite
 bun run build                            # engine + log server
 ```
@@ -78,17 +81,18 @@ bun run build                            # engine + log server
 **A task touching the engine or log server is not done until `bun run validate` and
 `bun run validate:full` have run green.** Run them, or report exactly which ran and why the rest
 could not. Every log-server change needs both integration suites: protocol conformance alone
-cannot establish engine compatibility. Typechecking is mandatory; Vitest strips types without
-checking them.
+cannot establish engine compatibility. Typechecking is mandatory; `bun run typecheck` checks source and test types before the suites.
 
 Integration boots ephemeral PostgreSQL 19 (`/usr/lib/postgresql/19/bin` on Debian/Ubuntu).
 Full qualification also requires Linux amd64, `taskset` and Podman. The always-on circuit is exercised on every run;
 `CIRCUITS_DBSP_INDEXES`/`_COUNTS` select serving tiers, not whether the circuit exists.
 
-`vitest.config.ts` assigns every file to `unit` (explicit allowlist) or `integration` (everything
-else). A new test is integration unless added to the unit list. Unit setup only builds the log
-server; integration setup builds both binaries once, and `packages/ds-rust` starts the workspace
-binary, never an unrelated binary on `PATH`. `DS_RUST_BIN` is an explicit override.
+`scripts/test.ts` assigns every owned file to `unit` (explicit allowlist) or `integration`
+(everything else). A new test is integration unless added to the unit list. The coordinator builds
+required Rust binaries once before four isolated Bun test workers start. Each integration file
+gets a PostgreSQL cluster through `scripts/test-integration-setup.ts`; teardown surrounds all of
+the file's hooks. `packages/ds-rust` starts the workspace binary, and `DS_RUST_BIN` is an explicit
+override. The upstream Durable Streams protocol suite keeps its Vitest runner.
 `DS_MEMORY=1` removes durability on Linux; macOS falls back to WAL.
 
 `bun install` installs `.githooks/` via `prepare`; pre-commit runs `validate`. There is **no local

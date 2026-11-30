@@ -19,10 +19,10 @@
 //      no duplicates either — the ingestor either finished the chunked append (and acknowledged) or
 //      finished nothing (and Postgres re-delivers).
 
+import { afterEach, describe, expect, it } from "bun:test";
 import { createServer, request } from "node:http";
 
 import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery, waitFor } from "./engine-native.js";
 import { bootHarness, type BootOptions, drainEngine, type Harness } from "./harness.js";

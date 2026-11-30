@@ -1,7 +1,8 @@
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 // Shared membership initialization can take longer than two seconds. A queued create must wait
 // for that seed while replication and existing shapes keep advancing.
 import type { Schema } from "@circuits/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   createShape,

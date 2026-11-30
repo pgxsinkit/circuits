@@ -13,13 +13,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { type ApiServer, createApiServer } from "@circuits/api";
-import { createClient, type CircuitsClient, type ShapeMaterialization } from "@circuits/client";
+import { type CircuitsClient, createClient, type ShapeMaterialization } from "@circuits/client";
 import { DurableStreamTestServer, type TestServerOptions } from "@circuits/ds-rust";
 import { createPgOracle, createPgTables, type Oracle } from "@circuits/oracle";
 import type { ChangeEvent, Row, Schema, ShapeDef } from "@circuits/protocol";
 import pgpkg from "pg";
 
-import { compareShapeSets, type CompareResult } from "./compare.js";
+import { type CompareResult, compareShapeSets } from "./compare.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -267,7 +267,9 @@ export interface BootOptions {
 function adminUrl(): string {
   const url = process.env.CIRCUITS_TEST_PG_URL;
   if (!url)
-    throw new Error("CIRCUITS_TEST_PG_URL not set (vitest.integration-setup.ts should boot Postgres for this file)");
+    throw new Error(
+      "CIRCUITS_TEST_PG_URL not set (scripts/test-integration-setup.ts should boot Postgres for this file)",
+    );
   return url;
 }
 

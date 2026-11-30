@@ -2,8 +2,9 @@
 // occasional empty combinators, over more shapes and a longer op stream than the default fuzz.
 // Deterministic (fixed base seed) so it runs in CI and replays exactly; env tunables scale it.
 
+import { describe, expect, it } from "bun:test";
+
 import type { Schema } from "@circuits/protocol";
-import { describe, expect, it } from "vitest";
 
 import { formatCompare } from "./compare.js";
 import { applyOp, bootHarness, drainEngine, waitForConvergence } from "./harness.js";

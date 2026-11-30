@@ -3,8 +3,9 @@
 // `docs/ARCHITECTURE.md` §7 (subset queries and client positioning).
 // Plus subscription lifecycle (one-shot close, feed cleanup on error) against a fake tRPC.
 
+import { describe, expect, it, vi } from "bun:test";
+
 import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
-import { describe, expect, it, vi } from "vitest";
 
 import {
   cmpCodePoints,
@@ -17,16 +18,16 @@ import {
   pageSupersedes,
   parsePageSnapshot,
   startLeaseRenewal,
-  trackPageSnapshot,
-  xid32,
   type SubsetDeps,
   type SubsetView,
+  trackPageSnapshot,
+  xid32,
 } from "./subset.js";
 
 const fakeFeed = vi.hoisted(() => ({ queue: [] as StreamEnvelope[], wake: undefined as (() => void) | undefined }));
 
 // Drive the collection's actual tail for page/live races; lifecycle tests leave it empty.
-vi.mock("@durable-streams/client", () => ({
+await vi.mock("@durable-streams/client", () => ({
   stream: async ({ signal }: { signal: AbortSignal }) => ({
     jsonStream: async function* () {
       while (!signal.aborted) {
@@ -256,7 +257,7 @@ describe("page snapshot positioning (transaction visibility, not LSN order)", ()
       value: { id: 1, n: 10 },
     });
     // …and its version is now that change, so a re-delivery of an older change stays dropped.
-    expect(view.applied.get("1")).toBe(lsnToU64("0/90"));
+    expect(view.applied.get("1")).toBe(lsnToU64("0/90")!);
     expect(mergeFeedDelta(view, txn(upsert(1, "0/80", { n: 5 }), "104"))).toBeNull();
   });
 

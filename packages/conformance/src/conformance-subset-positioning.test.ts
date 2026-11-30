@@ -4,10 +4,11 @@
 // LSN positioning drops the feed copy (commit LSN < snapshot LSN) so the row is counted exactly once.
 // See docs/ARCHITECTURE.md §7 (subset queries and client positioning).
 
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+
 import { lsnToU64, mergeFeedDelta, type SubsetView } from "@circuits/client";
 import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
 import pgpkg from "pg";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { bootHarness, drainEngine, type Harness } from "./harness.js";
 

@@ -8,6 +8,6 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "bun --cwd ../.. run test:ts packages/ds-rust"
   }
 }

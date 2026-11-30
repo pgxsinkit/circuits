@@ -7,8 +7,9 @@
 // the "leave" envelope is never emitted, so we rely on `drainEngine` (the offset barrier still
 // advances) instead of awaitTxId, then take a single snapshot comparison.
 
+import { afterEach, describe, expect, it } from "bun:test";
+
 import type { Schema, ShapeDef } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { compareShapeSets, formatCompare } from "./compare.js";
 import { applyOp, bootHarness, drainEngine, type Harness, snapshotCompare, waitForConvergence } from "./harness.js";

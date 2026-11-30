@@ -4,12 +4,11 @@
 // tests pin the resolution rules: the workspace build, an explicit DS_RUST_BIN, and a loud failure
 // otherwise.
 
+import { afterEach, describe, expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-
-import { afterEach, describe, expect, it } from "vitest";
 
 import { ensureServerBinary, workspaceServerBinary } from "./index.js";
 
@@ -37,7 +36,7 @@ describe("durable-streams-server resolution", () => {
     const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target");
     const bin = ensureServerBinary();
     expect(bin).toBe(join(target, "debug", "durable-streams-server"));
-    expect(existsSync(bin), "the vitest global setup builds the log server").toBe(true);
+    expect(existsSync(bin), "the test coordinator builds the log server").toBe(true);
   });
 
   it("honours CARGO_TARGET_DIR", () => {

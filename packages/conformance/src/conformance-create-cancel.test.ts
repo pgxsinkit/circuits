@@ -9,8 +9,9 @@
 //
 // Both shape kinds a native consumer uses — a plain equality shape and a subquery shape — are covered.
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Schema } from "@circuits/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   createShape,

@@ -5,7 +5,7 @@
 // It pins the provider wire behaviour the engine depends on; it is not a durability or fault
 // qualification of the store.
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 
 import { DurableStreamTestServer } from "./index.js";
 

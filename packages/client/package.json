@@ -8,7 +8,7 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "bun --cwd ../.. run test:ts packages/client"
   },
   "dependencies": {
     "@circuits/api": "workspace:*",

@@ -11,8 +11,9 @@
 // the `emitted` counter (`GET /state/node?id=shape:<id>`) rather than long-poll timing: a write
 // that matches only shape A must not move shape B's counter at all, not "eventually settle".
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Predicate, Schema } from "@circuits/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createShape } from "./engine-native.js";
 import { applyOp, bootHarness, drainEngine, type Harness } from "./harness.js";

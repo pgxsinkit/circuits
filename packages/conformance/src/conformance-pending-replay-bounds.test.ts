@@ -1,7 +1,7 @@
+import { afterEach, describe, expect, it } from "bun:test";
 import { createServer, request } from "node:http";
 
 import type { Schema, StreamEnvelope } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery, type ShapeResp, sleep, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";

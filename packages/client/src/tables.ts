@@ -13,7 +13,7 @@
 // call happened to use.
 
 import type { Schema, TableDef } from "@circuits/protocol";
-import { canonicalTable, PUBLIC_SCHEMA, parseTableRef } from "@circuits/protocol";
+import { canonicalTable, parseTableRef, PUBLIC_SCHEMA } from "@circuits/protocol";
 
 /**
  * The schema's tables keyed by their canonical `schema.name`, built once.

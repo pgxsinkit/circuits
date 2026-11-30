@@ -2,8 +2,9 @@
 // machinery — enter/leave churn, pk-changing "updates", re-insert of a deleted pk, idempotent and
 // redundant ops, high-churn over a tiny pk space, and multiple shapes across multiple tables.
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Row, Schema, ShapeDef } from "@circuits/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { formatCompare } from "./compare.js";
 import { applyOp, bootHarness, drainEngine, type Harness, waitForConvergence } from "./harness.js";

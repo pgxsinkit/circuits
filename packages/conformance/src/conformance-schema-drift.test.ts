@@ -12,8 +12,9 @@
 // The engine is booted with the reconciler effectively off (1 h) except in the test that exercises
 // it, so the other cases genuinely go through the ingest path rather than being swept up by a tick.
 
+import { afterEach, describe, expect, it } from "bun:test";
+
 import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";

@@ -7,8 +7,9 @@
 // Everything here is driven through the NATIVE surface (`POST /shapes` + raw durable-streams reads),
 // the boundary a table name crosses.
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Schema, StreamEnvelope } from "@circuits/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery, waitFor } from "./engine-native.js";
 import { applyOp, bootHarness, drainEngine, type Harness } from "./harness.js";

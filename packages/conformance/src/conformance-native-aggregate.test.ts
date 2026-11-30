@@ -1,5 +1,6 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+
 import type { Row, Schema } from "@circuits/protocol";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { foldStream, pgQuery } from "./engine-native.js";
 import { bootHarness, type Harness } from "./harness.js";

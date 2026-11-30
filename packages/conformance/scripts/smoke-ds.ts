@@ -1,11 +1,11 @@
-// Smoke test (not a vitest test): resolve open questions empirically —
+// Smoke test (run directly): resolve open questions empirically —
 //  1. the DurableStreamTestServer stream-path layout (prefix? slashes?),
 //  2. that our State-Protocol envelope round-trips through createStreamDB into a
 //     materialized TanStack collection.
-// Run: bun run --cwd packages/conformance tsx scripts/smoke-ds.ts
+// Run: bun packages/conformance/scripts/smoke-ds.ts
 
 import { DurableStreamTestServer } from "@circuits/ds-rust";
-import { createStreamDB, createStateSchema } from "@durable-streams/state/db";
+import { createStateSchema, createStreamDB } from "@durable-streams/state/db";
 import { z } from "zod";
 
 type Envelope = {

@@ -3,9 +3,10 @@
 // record, so we also write to it directly (bypassing the applyOp helper) to prove the engine tracks
 // the database itself — and still compare the materialized shape to the oracle (the same Postgres).
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Schema, ShapeDef } from "@circuits/protocol";
 import pgpkg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { formatCompare } from "./compare.js";
 import { applyOp, bootHarness, drainEngine, type Harness, waitForConvergence } from "./harness.js";

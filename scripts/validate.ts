@@ -48,7 +48,6 @@ function resources(): void {
     `${platform()} ${release()}, ${availableParallelism()} available CPUs, ${Math.round(totalmem() / 1024 ** 3)} GiB RAM`,
   );
   run(["bun", "--version"]);
-  run(["node", "--version"]);
   if (platform() === "linux") {
     console.log(
       readFileSync("/proc/self/status", "utf8")

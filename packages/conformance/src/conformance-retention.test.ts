@@ -7,9 +7,10 @@
 // The engine is booted with second-scale retention knobs (see `apps/engine/README.md` for the
 // production defaults: 30 min idle, 7 day TTL, 60 s sweep).
 
+import { afterEach, describe, expect, it } from "bun:test";
+
 import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
 import pgpkg from "pg";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { bootHarness, drainEngine, type Harness } from "./harness.js";
 import { holdStreamDeletion } from "./retirement-proxy.js";

@@ -1,3 +1,4 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 // A committed transaction that is not yet visible to new snapshots, against the subset
 // snapshot/live-tail seam and the full-shape backfill/live seam.
 //
@@ -20,13 +21,12 @@
 // row on the same feed the client must have applied) compared with SQL.
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, request, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 
 import { lsnToU64, type SubsetSubscription } from "@circuits/client";
 import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
 import pg from "pg";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { bootHarness, drainEngine, type Harness } from "./harness.js";
 
@@ -103,37 +103,40 @@ let steps: { beforeHead?: () => Promise<void>; afterHead?: () => Promise<void> }
 let seen: { feedUrl?: string; offset?: string; page?: Page } = {};
 let holdPage: ((res: Response) => Promise<void>) | undefined;
 const realFetch = globalThis.fetch;
-globalThis.fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-  const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-  // Only the client's HEAD of ITS feed (the stream `subset.live` answered with) is a hook point;
-  // the harness HEADs the change log too.
-  const feedHead = method === "HEAD" && seen.feedUrl !== undefined && url.split("?")[0] === seen.feedUrl;
-  if (feedHead && steps.beforeHead) {
-    const step = steps.beforeHead;
-    steps.beforeHead = undefined;
-    await step();
-  }
-  const res = await realFetch(input, init);
-  if (url.includes("/subset.live") && seen.feedUrl === undefined) {
-    seen.feedUrl = trpcData<{ streamUrl: string }>(await res.clone().json())?.streamUrl;
-  }
-  if (feedHead && seen.offset === undefined) {
-    seen.offset = res.headers.get("stream-next-offset") ?? undefined;
-    if (steps.afterHead) {
-      const step = steps.afterHead;
-      steps.afterHead = undefined;
+globalThis.fetch = Object.assign(
+  async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+    // Only the client's HEAD of ITS feed (the stream `subset.live` answered with) is a hook point;
+    // the harness HEADs the change log too.
+    const feedHead = method === "HEAD" && seen.feedUrl !== undefined && url.split("?")[0] === seen.feedUrl;
+    if (feedHead && steps.beforeHead) {
+      const step = steps.beforeHead;
+      steps.beforeHead = undefined;
       await step();
     }
-  }
-  if (url.includes("/subset.query") && seen.page === undefined) seen.page = trpcData<Page>(await res.clone().json());
-  if (url.includes("/subset.query") && holdPage) {
-    const hook = holdPage;
-    holdPage = undefined;
-    await hook(res);
-  }
-  return res;
-};
+    const res = await realFetch(input, init);
+    if (url.includes("/subset.live") && seen.feedUrl === undefined) {
+      seen.feedUrl = trpcData<{ streamUrl: string }>(await res.clone().json())?.streamUrl;
+    }
+    if (feedHead && seen.offset === undefined) {
+      seen.offset = res.headers.get("stream-next-offset") ?? undefined;
+      if (steps.afterHead) {
+        const step = steps.afterHead;
+        steps.afterHead = undefined;
+        await step();
+      }
+    }
+    if (url.includes("/subset.query") && seen.page === undefined) seen.page = trpcData<Page>(await res.clone().json());
+    if (url.includes("/subset.query") && holdPage) {
+      const hook = holdPage;
+      holdPage = undefined;
+      await hook(res);
+    }
+    return res;
+  },
+  { preconnect: realFetch.preconnect },
+);
 function trpcData<T>(body: unknown): T | undefined {
   const one = (Array.isArray(body) ? body[0] : body) as { result?: { data?: T } } | undefined;
   return one?.result?.data;

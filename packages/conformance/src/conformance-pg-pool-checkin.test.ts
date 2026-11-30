@@ -1,6 +1,7 @@
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Schema } from "@circuits/protocol";
 import pgpkg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { waitFor } from "./engine-native.js";
 import { bootHarness, type Harness } from "./harness.js";

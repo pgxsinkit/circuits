@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs a command with the toolchain this repository pins: Rust from rust-toolchain.toml, bun and
 # node from mise.toml. Every package script that reaches cargo goes through here, directly or
-# through the vitest global setups, which build the engine and the log server.
+# through the test coordinator, which builds the engine and the log server.
 #
 # With mise on PATH the command runs under `mise exec`, which resolves the pins for this repository
 # whatever the calling environment carries. That matters: a shell, editor or git client that

@@ -5,8 +5,9 @@
 //
 // Tunables (env): FUZZ_SEEDS (scenarios per run), FUZZ_SHAPES, FUZZ_OPS, SEED (base seed).
 
+import { describe, expect, it } from "bun:test";
+
 import type { Schema } from "@circuits/protocol";
-import { describe, expect, it } from "vitest";
 
 import { formatCompare } from "./compare.js";
 import { applyOp, bootHarness, drainEngine, waitForConvergence } from "./harness.js";

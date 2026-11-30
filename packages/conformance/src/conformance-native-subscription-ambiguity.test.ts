@@ -2,11 +2,11 @@
 // its response is lost. These tests put an ordinary reverse proxy in front of the public API and
 // reproduce both ambiguous outcomes through the published client; no engine internals are used.
 
+import { afterEach, describe, expect, it } from "bun:test";
 import { createServer, request } from "node:http";
 
-import { createClient, type CircuitsClient } from "@circuits/client";
+import { type CircuitsClient, createClient } from "@circuits/client";
 import type { Row, Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";

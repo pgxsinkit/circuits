@@ -15,9 +15,10 @@
 // The engine is booted with second-scale knobs (production defaults: 1 GiB / 1 day segments, a
 // 7 day retain window — see `apps/engine/README.md`).
 
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+
 import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
 import pgpkg from "pg";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { bootHarness, drainEngine, engineChangesOffset, engineChangesSegment, type Harness } from "./harness.js";
 

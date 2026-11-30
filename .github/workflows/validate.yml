@@ -34,14 +34,10 @@ jobs:
           components: rustfmt, clippy
           rustflags: ""
 
-      # Bun includes the formatter; oxlint is a dev dependency. No `bun-version`: setup-bun reads package.json's
-      # `packageManager`, which mise.toml matches.
+      # Native type-aware lint requires Bun canary.
       - uses: oven-sh/setup-bun@v2
-
-      # oxlint starts under node; the version is mise.toml's.
-      - uses: actions/setup-node@v7
         with:
-          node-version: 26
+          bun-version: canary
 
       - run: bun install --frozen-lockfile
 
@@ -70,13 +66,10 @@ jobs:
         with:
           rustflags: ""
 
-      # No `bun-version`: setup-bun reads package.json's `packageManager`, which mise.toml matches.
+      # The owned TypeScript suites run on Bun canary.
       - uses: oven-sh/setup-bun@v2
-
-      # vitest runs under node; the version is mise.toml's.
-      - uses: actions/setup-node@v7
         with:
-          node-version: 26
+          bun-version: canary
 
       # Install the supported server major from PostgreSQL's official Ubuntu repository.
       # Disable automatic cluster creation; the harness owns its ephemeral cluster.

@@ -1,9 +1,10 @@
 // ADR-0002 makes a bare table name ingress shorthand for public.<name>. The published native client
 // must therefore accept either spelling independently of which spelling keyed its local Schema.
 
+import { afterEach, describe, expect, it } from "bun:test";
+
 import { createClient } from "@circuits/client";
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { bootHarness, type Harness } from "./harness.js";
 

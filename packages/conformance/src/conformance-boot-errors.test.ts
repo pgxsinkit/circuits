@@ -16,11 +16,12 @@
 // waits for a successful boot by construction: here the point is precisely what happens when the
 // boot does NOT succeed.
 
+import { afterEach, describe, expect, it } from "bun:test";
+
 import { DurableStreamTestServer } from "@circuits/ds-rust";
 import pgpkg from "pg";
-import { afterEach, describe, expect, it } from "vitest";
 
-import { buildEngine, spawnRawEngine, type RawEngine } from "./harness.js";
+import { buildEngine, type RawEngine, spawnRawEngine } from "./harness.js";
 
 /** A port nothing listens on — a connect here is refused at once (the retryable case). */
 const DEAD_PG_PORT = 5;
@@ -36,7 +37,9 @@ const BLACKHOLE_PG = "postgres://u:p@10.255.255.1:5432/db";
 function adminUrl(): string {
   const url = process.env.CIRCUITS_TEST_PG_URL;
   if (!url)
-    throw new Error("CIRCUITS_TEST_PG_URL not set (vitest.integration-setup.ts should boot Postgres for this file)");
+    throw new Error(
+      "CIRCUITS_TEST_PG_URL not set (scripts/test-integration-setup.ts should boot Postgres for this file)",
+    );
   return url;
 }
 
@@ -45,7 +48,7 @@ function adminUrl(): string {
  * `invalid_authorization_specification` class a wrong password produces.
  *
  * A wrong PASSWORD cannot be tested here: the harness's ephemeral Postgres is `initdb --auth=trust`
- * (see `vitest.global-setup.ts`), so it accepts any password for a role that exists. A missing role
+ * (see `scripts/test.ts`), so it accepts any password for a role that exists. A missing role
  * is refused by the very same code path, with the same SQLSTATE class and the same "authentication
  * failed" verdict, and it does not depend on the cluster's `pg_hba` at all.
  */

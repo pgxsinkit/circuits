@@ -18,7 +18,7 @@ import type {
   Value,
 } from "@circuits/protocol";
 import { stream } from "@durable-streams/client";
-import { createCollection, type ChangeMessageOrDeleteKeyMessage, type Collection } from "@tanstack/db";
+import { type ChangeMessageOrDeleteKeyMessage, type Collection, createCollection } from "@tanstack/db";
 import type { createTRPCClient } from "@trpc/client";
 
 import { resolveTableDef } from "./tables.js";

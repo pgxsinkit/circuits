@@ -1,10 +1,10 @@
 // Native shape handles promise a durable, appendable stream. Storage failures must not turn an
 // acknowledged shape into a silently stale stream or cause a new subscriber to receive a dead URL.
 
+import { afterEach, describe, expect, it } from "bun:test";
 import { createServer, request } from "node:http";
 
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness, spawnRawEngine } from "./harness.js";

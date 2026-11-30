@@ -1,8 +1,9 @@
 // PostgreSQL composite primary keys are supported by native introspection. Distinct key tuples must
 // therefore remain distinct through backfill, routing, and durable-stream emission.
 
+import { afterEach, describe, expect, it } from "bun:test";
+
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery } from "./engine-native.js";
 import { bootHarness, type Harness } from "./harness.js";

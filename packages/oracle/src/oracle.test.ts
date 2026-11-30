@@ -1,6 +1,7 @@
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Schema } from "@circuits/protocol";
 import pgpkg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createPgOracle, createPgTables, type Oracle } from "./index.js";
 
@@ -9,7 +10,9 @@ import { createPgOracle, createPgTables, type Oracle } from "./index.js";
 function adminUrl(): string {
   const url = process.env.CIRCUITS_TEST_PG_URL;
   if (!url)
-    throw new Error("CIRCUITS_TEST_PG_URL not set (vitest.integration-setup.ts should boot Postgres for this file)");
+    throw new Error(
+      "CIRCUITS_TEST_PG_URL not set (scripts/test-integration-setup.ts should boot Postgres for this file)",
+    );
   return url;
 }
 

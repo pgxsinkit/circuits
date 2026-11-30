@@ -13,8 +13,9 @@
 // Readiness must reflect that (503, so traffic goes elsewhere); liveness must not (200, because
 // restarting fixes nothing and would only lose the parked state the operator is about to recover).
 
+import { afterEach, describe, expect, it } from "bun:test";
+
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { pgQuery, waitFor } from "./engine-native.js";
 import { bootHarness, type BootOptions, type Harness } from "./harness.js";

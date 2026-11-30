@@ -1,7 +1,8 @@
+import { afterEach, describe, expect, it } from "bun:test";
+
 // Resolved-schema mistakes are caller errors. Refusing them must not leave an acknowledged
 // subscription, a shape record, or a shape stream; a schema that is still resolving is retryable.
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, lockTable, pgQuery, tableLockWaiters, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";

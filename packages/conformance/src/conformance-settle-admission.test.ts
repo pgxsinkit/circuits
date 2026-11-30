@@ -1,3 +1,4 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 // Settling snapshots against what the engine has already fanned out — the failure behaviour.
 //
 // `conformance-subset-seam.test.ts` proves the settle makes a committed-but-invisible transaction T
@@ -24,7 +25,6 @@ import { join, resolve } from "node:path";
 
 import type { Row, Schema, StreamEnvelope } from "@circuits/protocol";
 import pg from "pg";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { bootHarness, drainEngine, type Harness } from "./harness.js";
 

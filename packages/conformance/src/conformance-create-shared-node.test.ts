@@ -16,8 +16,9 @@
 // table parks the create AFTER its snapshot is fixed. The inner change then commits, propagates
 // through the shared node (observed on the live sibling), and only then is the create released.
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Schema } from "@circuits/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createShape, lockTable, pgQuery, streamKeys, waitFor, waitForLockWaiter } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";

@@ -3,21 +3,21 @@
 # ITER iterations pass). Each iteration uses a fresh random base seed and many random-predicate
 # shapes. On failure the test output prints `FAILED seed=<n>`; replay it exactly with:
 #
-#     SEED=<n> bun run vitest run packages/conformance/src/conformance-fuzz.test.ts
+#     SEED=<n> bun run test:fuzz
 #
 # Usage: scripts/conformance-loop.sh [iterations]   (default 50)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
 ITER="${1:-50}"
-bun run vitest --version >/dev/null 2>&1 || { echo "install deps first: bun install"; exit 2; }
+bun --version >/dev/null 2>&1 || { echo "install Bun first: mise install"; exit 2; }
 
 for i in $(seq 1 "$ITER"); do
   echo "=== conformance loop ${i}/${ITER} ==="
-  if ! bun run vitest run packages/conformance/src/conformance-fuzz.test.ts; then
+  if ! bun run test:fuzz; then
     echo ""
     echo "CONFORMANCE FAILED on iteration ${i}. See the 'FAILED seed=' line above and replay with:"
-    echo "  SEED=<n> bun run vitest run packages/conformance/src/conformance-fuzz.test.ts"
+    echo "  SEED=<n> bun run test:fuzz"
     exit 1
   fi
 done

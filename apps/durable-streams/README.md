@@ -187,8 +187,8 @@ The instrumentation is deliberately lean and aimed at finding bottlenecks: a sin
 
 The suite runs with the workspace's Vitest 5. Published conformance package `0.3.7` declares
 Vitest 4 as a regular dependency, which otherwise loads a second runner and fails during test
-collection. The root `package.json` overrides only that package's Vitest dependency to `$vitest`
-(the root's declared version). Remove the override when upgrading to an upstream release that
+collection. The root `package.json` overrides only that package's Vitest dependency to `5.1.2`
+(the conformance app's declared version). Remove the override when upgrading to an upstream release that
 uses a Vitest peer dependency supporting version 5.
 
 ```bash

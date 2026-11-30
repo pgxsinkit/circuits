@@ -1,8 +1,9 @@
 // End-to-end conformance: drive Circuits through the real tRPC API + streamdb client and
 // assert the materialized shape set equals the oracle for the same op stream.
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Schema, ShapeDef } from "@circuits/protocol";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { formatCompare } from "./compare.js";
 import { applyOp, bootHarness, drainEngine, type Harness, waitForConvergence } from "./harness.js";

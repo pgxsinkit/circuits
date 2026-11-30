@@ -2,8 +2,9 @@
 // loaded page boundary by the published client. Those two comparisons must agree for every text
 // value or an unloaded row can enter (or a loaded row can leave) the window spuriously.
 
+import { afterEach, describe, expect, it } from "bun:test";
+
 import type { Row, Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { pgQuery, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";

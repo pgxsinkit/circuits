@@ -5,7 +5,7 @@
   "description": "End-to-end conformance suite: asserts the real stack (Postgres, engine, wire protocol) agrees with the oracle on every shape.",
   "type": "module",
   "scripts": {
-    "test": "vitest run"
+    "test": "bun --cwd ../.. run test:ts packages/conformance"
   },
   "dependencies": {
     "@circuits/api": "workspace:*",

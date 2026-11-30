@@ -8,10 +8,10 @@
 // retry). It uses the same ordinary HTTP proxy in front of durable-streams and no engine internals:
 // SQL, the native control plane, `GET /metrics`, and a SIGKILL.
 
+import { afterEach, describe, expect, it } from "bun:test";
 import { createServer, request } from "node:http";
 
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery, waitFor } from "./engine-native.js";
 import { bootHarness, drainEngine, type Harness } from "./harness.js";

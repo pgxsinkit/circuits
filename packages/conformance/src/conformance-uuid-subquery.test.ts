@@ -6,9 +6,10 @@
 // (distinct literals are distinct shapes), a nested/depth-2 subquery that backfills a second table,
 // the index-eligibility of the cast form, and a LIVE move-in whose query-back runs over uuid columns.
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Predicate, Schema } from "@circuits/protocol";
 import pgpkg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, waitFor } from "./engine-native.js";
 import { applyOp, bootHarness, drainEngine, type Harness } from "./harness.js";

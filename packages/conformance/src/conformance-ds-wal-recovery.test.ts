@@ -3,9 +3,10 @@
 // client materialization.  The named drain barrier, rather than elapsed time, fences each source
 // transaction before the storage crash.
 
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+
 import type { Schema, ShapeDef } from "@circuits/protocol";
 import pgpkg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { bootHarness, drainEngine, type Harness, waitForConvergence } from "./harness.js";
 

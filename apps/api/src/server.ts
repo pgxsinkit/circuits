@@ -2,7 +2,7 @@ import type { AddressInfo } from "node:net";
 
 import { createHTTPServer } from "@trpc/server/adapters/standalone";
 
-import { createCore, type CircuitsCore } from "./core.js";
+import { type CircuitsCore, createCore } from "./core.js";
 import { appRouter } from "./router.js";
 
 export interface ApiServer {

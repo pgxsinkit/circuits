@@ -19,8 +19,9 @@
 //      would trip the same 1 ms timeout and prove nothing.);
 //   3. unset (the default), the same create works.
 
+import { afterEach, describe, expect, it } from "bun:test";
+
 import type { Row, Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { foldStream, pgQuery, waitFor } from "./engine-native.js";
 import { bootHarness, type BootOptions, drainEngine, type Harness } from "./harness.js";

@@ -1,13 +1,13 @@
+import { afterEach, describe, expect, it } from "bun:test";
 // A second process on an occupied replication slot must wait before startup writes. Once the
 // owner leaves, the successor reads the current durable catalog, including changes during the wait.
 import { createServer, request } from "node:http";
 
 import { DurableStreamTestServer } from "@circuits/ds-rust";
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { createShape, foldStream, pgQuery, waitFor } from "./engine-native.js";
-import { bootHarness, drainEngine, spawnRawEngine, type Harness, type RawEngine } from "./harness.js";
+import { bootHarness, drainEngine, type Harness, type RawEngine, spawnRawEngine } from "./harness.js";
 
 const schema: Schema = {
   tables: { items: { columns: { id: { type: "int" }, n: { type: "int" } }, primaryKey: "id" } },

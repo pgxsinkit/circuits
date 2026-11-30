@@ -1,3 +1,4 @@
+import { describe, expect, it } from "bun:test";
 // Process qualification for backlog 0007: compiled-counts recovery and two fatal Postgres
 // configurations. These exercise the native binary, real pgoutput and storage, without faults.
 import { execFileSync } from "node:child_process";
@@ -9,15 +10,16 @@ import { join } from "node:path";
 import { DurableStreamTestServer } from "@circuits/ds-rust";
 import type { StreamEnvelope } from "@circuits/protocol";
 import pgpkg from "pg";
-import { describe, expect, it } from "vitest";
 
-import { foldStream, waitFor, type ShapeResp } from "./engine-native.js";
-import { buildEngine, spawnRawEngine, type RawEngine } from "./harness.js";
+import { foldStream, type ShapeResp, waitFor } from "./engine-native.js";
+import { buildEngine, type RawEngine, spawnRawEngine } from "./harness.js";
 
 function adminUrl(): string {
   const url = process.env.CIRCUITS_TEST_PG_URL;
   if (!url)
-    throw new Error("CIRCUITS_TEST_PG_URL not set (vitest.integration-setup.ts should boot Postgres for this file)");
+    throw new Error(
+      "CIRCUITS_TEST_PG_URL not set (scripts/test-integration-setup.ts should boot Postgres for this file)",
+    );
   return url;
 }
 
@@ -168,8 +170,8 @@ async function assertCounts(url: string, shape: ShapeResp, expected: number): Pr
   const graph = (await response.json()) as {
     shapes: { id: string; circuit?: { label: string; counts: boolean } }[];
     arrangements: {
-      counts: { id: string; table: string; seeded: boolean; groupCols: string[] }[];
-      consumers: { index: string; dependentKind: string; dependentId: string }[];
+      counts: { id: string; input: string; table: string; seeded: boolean; groupCols: string[] }[];
+      consumers: { index: string; dependentKind: string; dependentId: string; connectingCol: string }[];
     };
   };
   expect(graph.shapes.find((s) => s.id === shape.shapeId)?.circuit).toEqual({ label: "counts", counts: true });

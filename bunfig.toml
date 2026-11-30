@@ -1,0 +1,39 @@
+[fmt]
+flavor = "oxfmt"
+printWidth = 120
+semi = true
+singleQuote = false
+trailingComma = "all"
+useTabs = false
+tabWidth = 2
+insertFinalNewline = true
+bracketSpacing = true
+# Preserve the recorded ADRs, notes and design history byte for byte.
+# Cargo owns Rust formatting.
+ignorePatterns = [
+  "**/dist/**",
+  "docs/adr/**",
+  "docs/notes/**",
+  "docs/superpowers/**",
+  "node_modules/**",
+  "target/**",
+  "tmp/**",
+]
+sortImports = { newlinesBetween = true }
+sortPackageJson = { sortScripts = true }
+
+# Named type-aware rules run through Bun's checker without the broader recommended rule pack.
+[lint]
+reportUnusedDisableDirectives = "error"
+ignorePatterns = ["**/dist/**", "node_modules/**", "target/**", "tmp/**"]
+
+[lint.rules]
+"@typescript-eslint/ban-ts-comment" = "error"
+"@typescript-eslint/no-explicit-any" = "error"
+"@typescript-eslint/no-deprecated" = "error"
+"@typescript-eslint/consistent-type-imports" = "error"
+"@typescript-eslint/no-floating-promises" = "error"
+"@typescript-eslint/no-misused-promises" = "error"
+
+[test]
+pathIgnorePatterns = ["apps/durable-streams/**", "**/node_modules/**", ".claude/worktrees/**", "tmp/**"]

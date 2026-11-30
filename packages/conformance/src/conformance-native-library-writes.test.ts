@@ -1,11 +1,11 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { afterEach, describe, expect, it } from "bun:test";
+import { type ChildProcess, spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createCore, type CircuitsCore, type ShapeHandle } from "@circuits/api";
+import { type CircuitsCore, createCore, type ShapeHandle } from "@circuits/api";
 import { DurableStreamTestServer } from "@circuits/ds-rust";
 import type { Schema } from "@circuits/protocol";
-import { afterEach, describe, expect, it } from "vitest";
 
 import { foldStream, waitFor } from "./engine-native.js";
 import { buildEngine } from "./harness.js";

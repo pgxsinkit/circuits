@@ -2,9 +2,8 @@
 // cycle it between tests. A normal stop must therefore discard wrapper-owned endpoint/storage
 // state; only crashAndRestart is allowed to retain it in place.
 
+import { describe, expect, it } from "bun:test";
 import { existsSync, rmSync } from "node:fs";
-
-import { describe, expect, it } from "vitest";
 
 import { DurableStreamTestServer } from "./index.js";
 

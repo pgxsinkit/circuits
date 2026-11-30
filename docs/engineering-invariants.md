@@ -60,19 +60,19 @@ bun run validate:full                      # explicit pre-release gate shared wi
 
 bun run format                             # check: bun fmt, then cargo fmt --check (rustfmt.toml: 120 cols, Max heuristics)
 bun run format:write                       # apply both
-bun run lint                               # check: oxlint (type-aware), then clippy -D warnings: the log server (release profile), the engine (dev profile)
-bun run lint:fix                           # oxlint --fix
-bun run typecheck                          # tsc --noEmit over the whole TS workspace (seconds; no PG, no engine)
-bun run test                               # unit only: both crates' Rust tests + the vitest `unit` project; no Postgres
-bun run test:integration                   # the vitest `integration` project (boots PG, engine, log server) + the protocol suite
+bun run lint                               # check: Bun lint (named type-aware rules), then clippy -D warnings: the log server (release profile), the engine (dev profile)
+bun run lint:fix                           # Bun lint --fix
+bun run typecheck                          # bun check --no-script over the whole TS workspace (seconds; no PG, no engine)
+bun run test                               # unit only: both crates' Rust tests + Bun's owned unit suite; no Postgres
+bun run test:integration                   # Bun's owned integration suite (boots PG, engine, log server) + the protocol suite
 bun run build                              # cargo build of the engine and the log server
 
 bun run engine:build                       # cargo build -p circuits-engine
 bun run engine:test                        # cargo test -p circuits-engine   (fast)
 bun run durable-streams:build              # cargo build -p durable-streams
 bun run test:durable-streams               # cargo test -p durable-streams
-bun run test:unit:ts                       # just the vitest `unit` project
-bun run test:integration:harness           # just the vitest `integration` project: the engine conformance harness
+bun run test:unit:ts                       # just the owned Bun unit suite
+bun run test:integration:harness           # just the owned Bun integration suite: the engine conformance harness
 bun run test:conformance                   # just the conformance package
 bun run test:durable-streams:conformance   # the Durable Streams protocol suite, against the log server's release build
 bun run test:fuzz                          # random-predicate fuzz vs oracle
@@ -96,21 +96,22 @@ engines sharing a temporary filesystem across namespaces. Explicit membership pa
 remain operator-managed. Transaction and pending spill directories have their own
 per-engine deployment requirements.
 
-**vitest does not typecheck** — it runs through esbuild, which strips types without reading them.
-`bun run typecheck` is the gate (one root `tsconfig.json` over every TS package + the test files; CI
-runs it right after install, before the suites).
+**Typechecking runs before the tests.** `bun run typecheck` checks every TypeScript package and
+test file through the root `tsconfig.json`. The compiler runs inside Bun.
 
-**Every vitest file is in exactly one of two projects** (`vitest.config.ts`). `unit` is an explicit
-list of files that need neither the engine, a log server nor a Postgres server; its setup, `vitest.unit-setup.ts`, only builds the log server, which
-`packages/ds-rust/src/binary.test.ts` resolves but never starts. `integration` is every other file,
-so a new test file lands there unless it is added to the list.
+**Every owned test belongs to one of two lanes** (`scripts/test.ts`). `unit` is an explicit
+list of files that need neither the engine, a log server nor a Postgres server. Its coordinator
+only builds the log server, which `packages/ds-rust/src/binary.test.ts` resolves without starting.
+`integration` is every other owned file, so a new file enters that lane by default. Native Bun
+workers isolate files and run at most four at once. The upstream log-server protocol suite keeps
+its own Vitest runner.
 
 Give each integration file its own PostgreSQL cluster. Logical slot creation waits for older
 transactions across databases. A test that deliberately leaves a transaction open must not
 block engine startup in another file.
 
-**The harness runs the log server built here.** `vitest.global-setup.ts`, the `integration`
-project's setup, builds the engine and the log server once before the workers start, and
+**The harness runs the log server built here.** `scripts/test.ts` builds the engine and log
+server once before the isolated workers start, and
 `packages/ds-rust` spawns that binary. It never falls back to a `durable-streams-server` found
 elsewhere on the machine; `DS_RUST_BIN` overrides the path explicitly. `DS_MEMORY=1` removes
 durability for max-throughput runs (`--durability memory`, Linux-only).
@@ -122,11 +123,11 @@ log server is not "done" until the suites below have run green, and agents must 
 report exactly which ran and why the rest could not) before closing the task.**
 
 ```bash
-bun run validate                           # format, typecheck (vitest cannot see type errors), lint, both crates' Rust tests, TS unit tests
+bun run validate                           # format, typecheck, native lint, both crates' Rust tests, TS unit tests
 bun run validate:full                      # release-profile tests, engine harness, protocol matrix and image qualification
 ```
 
-The `integration` project includes `packages/conformance` — the engine-vs-oracle harness — and
+The integration lane includes `packages/conformance` — the engine-vs-oracle harness — and
 runs against the always-on circuit on every run (there is no off mode). The
 `CIRCUITS_DBSP_INDEXES`/`_COUNTS` tunables decide which shapes the circuit actually serves
 versus which fall through to the routing/fallback tiers.
