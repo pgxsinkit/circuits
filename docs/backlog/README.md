@@ -68,7 +68,7 @@ the remaining local surface; parked leads need evidence before they become defec
 | 0029       | Fixed                        | Committed metadata capture, durable close retries and owned completion of cancelled staged POST/PUT bodies.                               |
 | 0030       | Fixed                        | Accepted checkpoint tail capture and release recovery guards for false proofs and first/later WAL gaps.                                   |
 | 0031       | Fixed                        | Coherent runtime cache/watch publication prevents stale callbacks from hiding newer bytes and durable EOF.                                |
-| 0032       | Parked; unproved             | Two CLI startup connections failed after readiness; child/socket diagnostics added, five further full-file runs passed, cause unresolved. |
+| 0032       | Original incident parked     | False readiness reproduced and fixed using the child's bound-address report and port zero. Earlier transport failures remain unexplained. |
 | 0016       | Historical record            | Resolution boundaries, validation and deferred product choices; no new implementation authorization.                                      |
 
 - [0001 — A refused shape create is not logged](0001-refused-shape-create-not-logged.md) — resolved
@@ -102,7 +102,7 @@ the remaining local surface; parked leads need evidence before they become defec
 - [0029 — General metadata writers can capture speculative append state](0029-general-metadata-writers-capture-speculative-append-state.md) — resolved
 - [0030 — Checkpoint tail capture can cross a rejected append](0030-checkpoint-tail-can-cross-a-rejected-append.md) — resolved
 - [0031 — Tail watch publication can regress after close](0031-tail-watch-publication-can-regress-after-close.md) — resolved
-- [0032 — CLI readiness accepted before the first PUT connection was refused](0032-cli-readiness-accepted-before-first-connection-refused.md) — parked
+- [0032 — CLI readiness accepted before the first PUT connection was refused](0032-cli-readiness-accepted-before-first-connection-refused.md) — readiness ownership repaired; original transport failures parked
 - [0033 — Producer deduplication identity can lag durable bytes](0033-producer-deduplication-identity-can-lag-durable-bytes.md) — candidate
 - [0034 — Unsequenced output needs separate restart qualification](0034-unsequenced-output-needs-separate-restart-qualification.md) — parked
 

@@ -4,8 +4,8 @@
 //! typed, so the assertion has to be on the process the operator actually starts. `main()` exits
 //! before the runtime or the store is built, so the refusal cases cost a process spawn and no I/O.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 
 fn server() -> Command {
@@ -17,41 +17,6 @@ fn server() -> Command {
 /// `remove_dir_all` runs only when every assertion passed.
 fn temp_data_dir(tag: &str) -> tempfile::TempDir {
     tempfile::Builder::new().prefix(&format!("ds-test-cli-{tag}-")).tempdir().expect("create test temp dir")
-}
-
-/// Reserve an ephemeral port by binding it and reading the assignment back. The
-/// listener is dropped immediately, so this is a hint rather than a guarantee —
-/// but it beats hard-coding ports into a suite that runs its cases in parallel
-/// and leaves the previous run's sockets in TIME_WAIT.
-fn unused_local_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0)).expect("reserve test port").local_addr().unwrap().port()
-}
-
-/// Block until `port` accepts TCP and the child is still alive. Record probe
-/// endpoints for diagnosis; this does not establish which process accepted it.
-/// Panic at the deadline rather than let a later assertion hide startup failure.
-fn wait_until_listening(port: u16, child: &mut Child) -> (std::net::SocketAddr, std::net::SocketAddr) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(socket) => {
-                let endpoints = (socket.local_addr().unwrap(), socket.peer_addr().unwrap());
-                let status = child.try_wait().expect("read readiness child status");
-                assert!(
-                    status.is_none(),
-                    "readiness child {} on port {port} exited: {status:?}; probe {endpoints:?}",
-                    child.id()
-                );
-                return endpoints;
-            }
-            Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(25)),
-            Err(error) => panic!(
-                "server child {} never listened on port {port}: {error}; status {:?}",
-                child.id(),
-                child.try_wait()
-            ),
-        }
-    }
 }
 
 /// A spawned server and the data directory it owns, reaped in `Drop`.
@@ -67,6 +32,41 @@ fn wait_until_listening(port: u16, child: &mut Child) -> (std::net::SocketAddr, 
 struct ServerUnderTest {
     child: Child,
     dir: tempfile::TempDir,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ServerUnderTest {
+    /// Consume the address reported after this child's successful bind. With
+    /// `--port 0`, the kernel assigns and retains the port for that listener.
+    fn wait_until_listening(&mut self) -> SocketAddr {
+        let stdout = self.child.stdout.take().expect("server stdout must be piped");
+        let (ready, received) = std::sync::mpsc::channel();
+        self.stdout_reader = Some(std::thread::spawn(move || {
+            let mut ready = Some(ready);
+            for line in std::io::BufReader::new(stdout).lines() {
+                let line = line.expect("read server stdout");
+                let address = line
+                    .strip_prefix("durable-streams-server listening on http://")
+                    .and_then(|suffix| suffix.split_once(' '))
+                    .and_then(|(address, _)| address.parse::<SocketAddr>().ok());
+                if let Some(address) = address {
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(address);
+                    }
+                }
+            }
+        }));
+        let address = received.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|error| {
+            panic!(
+                "server child {} did not report its listener: {error}; status {:?}",
+                self.child.id(),
+                self.child.try_wait()
+            )
+        });
+        let status = self.child.try_wait().expect("read readiness child status");
+        assert!(status.is_none(), "server child {} exited after binding {address}: {status:?}", self.child.id());
+        address
+    }
 }
 
 impl Drop for ServerUnderTest {
@@ -76,6 +76,9 @@ impl Drop for ServerUnderTest {
         // panicking unwind nothing else will collect it. The data dir is removed
         // right after this, when the `TempDir` field drops.
         let _ = self.child.wait();
+        if let Some(reader) = self.stdout_reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -126,7 +129,7 @@ fn wal_with_an_explicit_data_dir_starts_even_under_tmp() {
     let dir = temp_data_dir("guard-wal-explicit");
 
     let child = server()
-        .args(["--durability", "wal", "--port", "14972", "--data-dir"])
+        .args(["--durability", "wal", "--port", "0", "--data-dir"])
         .arg(dir.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -151,7 +154,7 @@ fn memory_without_an_explicit_data_dir_still_starts() {
     // this test is about), it just lands somewhere that cleans itself up.
     let tmp = temp_data_dir("memory-default-data-dir");
     let child = server()
-        .args(["--durability", "memory", "--port", "14973"])
+        .args(["--durability", "memory", "--port", "0"])
         .env("TMPDIR", tmp.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -174,29 +177,27 @@ fn memory_without_an_explicit_data_dir_still_starts() {
 fn a_second_server_on_the_same_data_dir_is_refused() {
     let dir = temp_data_dir("data-dir-lock");
 
-    let owner_port = unused_local_port();
     let mut owner = ServerUnderTest {
         child: server()
-            .args(["--durability", "memory", "--port"])
-            .arg(owner_port.to_string())
+            .args(["--durability", "memory", "--port", "0"])
             .arg("--data-dir")
             .arg(dir.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn owner"),
         dir,
+        stdout_reader: None,
     };
     // The lock is taken during startup, so the contention assertion is only
     // meaningful once the first server is actually up.
-    wait_until_listening(owner_port, &mut owner.child);
+    owner.wait_until_listening();
 
     // Spawned with a bounded wait rather than `output()`: if the lock regresses, the second
     // server starts and serves forever, and `output()` would block on its stderr until the CI
     // job timeout. The regression has to read as a failed assertion, not as a hung job.
     let second = server()
-        .args(["--durability", "memory", "--port"])
-        .arg(unused_local_port().to_string())
+        .args(["--durability", "memory", "--port", "0"])
         .arg("--data-dir")
         .arg(owner.dir.path())
         .stdout(Stdio::null())
@@ -213,6 +214,54 @@ fn a_second_server_on_the_same_data_dir_is_refused() {
     );
     assert!(stderr.contains("already locked"), "the refusal must say the directory is locked; got: {stderr}");
     drop(owner);
+}
+
+/// A live child is insufficient evidence of listener ownership: another
+/// process can bind the released port before the child reaches its own bind.
+#[test]
+fn readiness_waits_for_the_child_to_bind() {
+    let competitor = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = competitor.local_addr().unwrap().port();
+    let dir = temp_data_dir("readiness-collision");
+    // Gate exec through stdin so the competing listener is the only process
+    // that can accept the probe until the test explicitly releases the child.
+    let mut child = Command::new("sh")
+        .args(["-c", "read -r gate; exec \"$@\"", "readiness-gate"])
+        .arg(env!("CARGO_BIN_EXE_durable-streams-server"))
+        .args(["--durability", "memory", "--port", "0", "--data-dir"])
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut gate = child.stdin.take().unwrap();
+    let (ready, received) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let mut server = ServerUnderTest { child, dir, stdout_reader: None };
+        let address = server.wait_until_listening();
+        ready.send((server, address)).unwrap();
+    });
+    let premature = received.recv_timeout(std::time::Duration::from_millis(100));
+    writeln!(gate, "start").unwrap();
+    let was_premature = premature.is_ok();
+    let (server, address) = match premature {
+        Ok(value) => value,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            received.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+        }
+        Err(error) => panic!("readiness worker failed: {error}"),
+    };
+    waiter.join().unwrap();
+    assert!(!was_premature, "readiness accepted the competing listener before child exec: {address}");
+    assert_ne!(address.port(), port, "readiness must identify the child's own listener");
+    let mut socket = TcpStream::connect(address).unwrap();
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    socket.write_all(b"HEAD /not-created HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 404"), "the reported listener must serve this child's requests: {response}");
+    drop(server);
 }
 
 #[test]
@@ -237,23 +286,23 @@ fn direct_delete_terminates_a_waiting_long_poll_over_http() {
         Ok(response)
     }
     let dir = temp_data_dir("delete-long-poll");
-    let port = unused_local_port();
     let mut server = ServerUnderTest {
         child: server()
-            .args(["--durability", "memory", "--port"])
-            .arg(port.to_string())
+            .args(["--durability", "memory", "--port", "0"])
             .arg("--data-dir")
             .arg(dir.path())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap(),
         dir,
+        stdout_reader: None,
     };
-    let probe = wait_until_listening(port, &mut server.child);
+    let address = server.wait_until_listening();
+    let port = address.port();
     let response = request(port, "PUT", "/waiter", None).unwrap_or_else(|error| {
         panic!(
-            "first PUT failed: {error}; child {} port {port} status {:?}; readiness local/peer {probe:?}",
+            "first PUT failed: {error}; child {} bound address {address} status {:?}",
             server.child.id(),
             server.child.try_wait()
         )
@@ -264,7 +313,7 @@ fn direct_delete_terminates_a_waiting_long_poll_over_http() {
     ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     let response = request(port, "DELETE", "/waiter", None).unwrap_or_else(|error| {
         panic!(
-            "DELETE failed: {error}; child {} port {port} status {:?}; readiness local/peer {probe:?}",
+            "DELETE failed: {error}; child {} bound address {address} status {:?}",
             server.child.id(),
             server.child.try_wait()
         )

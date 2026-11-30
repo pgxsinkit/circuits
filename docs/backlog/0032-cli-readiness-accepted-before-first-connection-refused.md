@@ -1,8 +1,8 @@
 # 0032 — CLI readiness accepted before the first PUT connection was refused
 
-Status: parked (two occurrences 2026-10-03; cause unresolved after bounded diagnostic qualification)
+Status: parked (original transport failures remain unattributed; readiness ownership fixture repaired 2026-11-30)
 Opened: 2026-10-03 · Area: `apps/durable-streams/tests/cli_durability_guards.rs`, readiness and child-process diagnostics
-Reopen trigger: `direct_delete_terminates_a_waiting_long_poll_over_http` again loses its first connection after readiness, or child/port diagnostics establish a repeatable startup defect.
+Reopen trigger: `direct_delete_terminates_a_waiting_long_poll_over_http` loses a request after consuming the child's own bound-address report, or serving diagnostics establish the cause of the earlier transport failures.
 
 Urgency: unproved startup/test lead, with no known production incident. Do not treat a passing rerun as proof the original failure was harmless or fixed.
 
@@ -58,3 +58,41 @@ repair; the self-connected-probe candidate has not been established by a control
 The final `bun run validate:full` for 0011 subsequently passed all five durability CLI cases and
 the three other CLI cases, as well as all unit, integration and protocol stages. That green gate
 permits closing the separately reproduced delivery repair; it does not resolve this startup lead.
+
+## Listener ownership qualification (2026-11-30)
+
+The 0.2.0 local release gate hit the first-request failure again, with a different transport
+symptom. `tmp/agents/release-020-full-validation.log` recorded `Connection reset by peer`
+(`os error 104`) on the first PUT, with the child still alive (`try_wait: Ok(None)`). The readiness
+probe's endpoints were distinct (`127.0.0.1:53730` to `127.0.0.1:38209`), eliminating TCP
+self-connection for that run. The subsequent full local gate and both GitHub release gates passed.
+
+Fresh qualification ran the unchanged HTTP case 150 times serially and 400 times over eight
+concurrent workers. It also ran all five CLI cases together twelve times. All 610 case executions
+passed. These runs did not reproduce the reset or explain the earlier connection refusals.
+
+A controlled test did reproduce the fixture's independent listener-ownership defect. A competing
+`TcpListener` holds the selected port while stdin gates the real server's exec. The previous
+`wait_until_listening(port, child)` returned the competitor's endpoints before the real binary had
+executed, because a successful TCP connection plus a live child does not identify the listener.
+The new `readiness_waits_for_the_child_to_bind` test failed against that helper with
+`readiness accepted the competing listener before child exec`.
+
+The fixture now starts servers with `--port 0` and reads the actual address from that child's
+existing successful-bind message. The kernel retains the assigned port for the server. Stdout is
+drained by an owned reader thread; child kill/reap precedes joining that reader and removing its
+data directory. Startup waits remain bounded and include child status on failure. The positive
+durability guards also use port zero, eliminating their hard-coded port collisions. The HTTP
+requests remain single attempts. The controlled regression holds the competitor throughout startup,
+verifies readiness waits until the gate opens, and sends an HTTP request to the child's reported
+address. No production serving code changed.
+
+This repairs a reproduced false-readiness path and improves attribution of any future request
+failure. The earlier refused connections and release-time reset remain unproved against that
+cause, so their investigation stays parked under the narrowed trigger above.
+
+Validation passed with `bun run validate` and `bun run validate:full`, including the six-case CLI
+file, 276 engine integration cases, the additional 18-case lifecycle lane, all five protocol
+storage configurations and candidate-image restart/purge qualification. The full gate log is
+`tmp/agents/backlog-0032-full.log`. The first full-gate attempt stopped at Bun's inherited temporary
+directory being read-only in the sandbox; the same command passed outside that sandbox.
