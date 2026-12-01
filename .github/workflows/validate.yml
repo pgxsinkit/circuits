@@ -27,8 +27,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # Reads rust-toolchain.toml, the one pin CI, the container builds and local work share.
-      # `rustflags: ""` because the action's default (`-D warnings`) would turn every rustc warning
-      # in either crate into a build failure; clippy below is where warnings are denied.
+      # The validation scripts enforce warnings through Cargo for local and CI runs.
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: rustfmt, clippy

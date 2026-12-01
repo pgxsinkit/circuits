@@ -14,6 +14,7 @@ export function validationEnvironment(source: NodeJS.ProcessEnv = process.env): 
   ].join(",");
   return {
     ...source,
+    CARGO_BUILD_WARNINGS: "deny",
     PATH: existsSync(`${postgresBin}/initdb`)
       ? [postgresBin, source.PATH].filter(Boolean).join(delimiter)
       : source.PATH,
