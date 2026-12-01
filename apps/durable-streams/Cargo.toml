@@ -5,7 +5,7 @@ edition = "2021"
 description = "High-performance Durable Streams server (Rust)"
 license = "Apache-2.0"
 # The optional object_store -> crc-fast dependency requires Rust 1.89; Tokio requires 1.85.
-# Local, CI and container builds use the workspace's Rust 1.99.1 toolchain.
+# Local, CI and container builds use the toolchain pinned in rust-toolchain.toml.
 rust-version = "1.89"
 repository = "https://github.com/pgxsinkit/circuits"
 readme = "README.md"

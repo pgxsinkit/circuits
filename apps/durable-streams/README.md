@@ -20,7 +20,7 @@ crates.io, npm or Docker Hub: the packages there under this name are upstream's.
 ## Quickstart
 
 **Build prerequisites:** a Rust toolchain — stable, **≥ 1.89** (the dependency minimum;
-edition 2021). This workspace builds and tests with **Rust 1.99.1**, pinned in
+edition 2021). This workspace builds and tests with the Rust version pinned in
 `rust-toolchain.toml`. Just `cargo`/`rustc` + a C linker; no system libraries and no default cargo
 features. Builds on Linux and macOS, x64 and arm64.
 
