@@ -85,7 +85,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The replication transaction a schema event was observed inside.
 ///
-/// It matters for one decision: whether the engine may restart the process over the event.
+/// It lets the engine compare a schema event with its actual seed snapshots.
 /// Delivery is at-least-once (a commit is acknowledged only after its append lands, and
 /// acknowledgements are flushed on an interval), so a restart re-delivers the very transaction that
 /// caused it. Carrying the xid lets the engine ask "does the state I would rebuild already reflect
@@ -94,6 +94,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TxnRef {
     pub xid: u32,
+    pub commit_lsn: u64,
+    pub timeline: u32,
 }
 
 /// What the ingestor reports to the engine when Postgres tells it a table moved underneath the
@@ -115,7 +117,7 @@ pub trait SchemaEvents: Send + Sync {
     ) -> BoxFuture<'a, ()>;
 
     /// `TRUNCATE` landed on these table names and relation OIDs. There is no row copy from which to
-    /// synthesise the deletes, so every dependent is retired; the schema does not change.
+    /// synthesise the deletes, so dependents without seed coverage are retired; the schema does not change.
     fn on_truncate<'a>(&'a self, tables: Vec<(TableRef, u32)>, txn: Option<TxnRef>) -> BoxFuture<'a, ()>;
 }
 
@@ -620,7 +622,11 @@ async fn stream_loop(
                 // anything else is decoded, so the dependents of a drifted/truncated table are
                 // already retired and its compiled schema already swapped by the time the next
                 // change for it arrives (ADR-0005).
-                let txn_ref = txn.as_ref().map(|t: &TxnBuffer| TxnRef { xid: t.xid() });
+                let txn_ref = txn.as_ref().map(|t: &TxnBuffer| TxnRef {
+                    xid: t.xid(),
+                    commit_lsn: dec.commit_lsn,
+                    timeline: epoch.timeline,
+                });
                 if let Message::Relation { .. } = msg {
                     dec.on_relation(msg, events, txn_ref).await;
                     continue;
@@ -848,8 +854,8 @@ impl Decoder {
         }
     }
 
-    /// `TRUNCATE`: the engine holds no row copy from which to synthesise the deletes, so every
-    /// dependent of every truncated table is retired (ADR-0005). Awaited, like drift.
+    /// `TRUNCATE`: the engine holds no row copy from which to synthesise the deletes, so
+    /// dependents with stale or unproven seeds are retired (ADR-0005). Awaited, like drift.
     ///
     /// Only **tracked** tables are reported. The publication is `FOR ALL TABLES`, so a truncate of
     /// any application table in the database reaches us; reporting one the engine does not sync
@@ -1479,12 +1485,13 @@ mod tests {
 
         let mut d = Decoder::new(tables.clone());
         let altered_msg = rel_msg(1, "public", "users", &[("id", 23), ("tenant", 23), ("name", 25), ("extra", 25)]);
-        d.on_relation(altered_msg.clone(), ev.as_ref(), Some(TxnRef { xid: 7 })).await;
+        let txn = TxnRef { xid: 7, commit_lsn: 10, timeline: 1 };
+        d.on_relation(altered_msg.clone(), ev.as_ref(), Some(txn)).await;
         assert_eq!(ev.drifted(), std::slice::from_ref(&t_ref));
         assert_eq!(ev.drifts.lock().unwrap()[0].1, altered);
         // The enclosing transaction travels with the report — it is what lets the engine tell a
         // first delivery from a replay.
-        assert_eq!(ev.drifts.lock().unwrap()[0].2, Some(TxnRef { xid: 7 }));
+        assert_eq!(ev.drifts.lock().unwrap()[0].2, Some(txn));
 
         // The handler swapped the compiled schema, so the re-sent `R` now matches and reports
         // nothing more.

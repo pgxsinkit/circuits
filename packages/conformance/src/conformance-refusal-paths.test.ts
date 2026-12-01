@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 // configurations. These exercise the native binary, real pgoutput and storage, without faults.
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -59,7 +59,6 @@ async function withFixture<T>(pgAdmin: string, body: (fixture: Fixture) => Promi
   const pgUrl = url.toString();
   const engines: RawEngine[] = [];
   const ds = new DurableStreamTestServer({ port: 0, durability: "wal" });
-  const circuitDir = mkdtempSync(join(tmpdir(), "circuits-refusal-counts-"));
   let result: { value: T } | undefined;
   const failures: unknown[] = [];
   try {
@@ -91,7 +90,6 @@ async function withFixture<T>(pgAdmin: string, body: (fixture: Fixture) => Promi
           CIRCUITS_LOG: "info",
           CIRCUITS_TRACE: "1",
           CIRCUITS_DBSP_COUNTS: "",
-          CIRCUITS_DBSP_DIR: circuitDir,
           CIRCUITS_SCHEMA_RECONCILE_SECS: "3600",
           ...extraEnv,
         });
@@ -138,14 +136,6 @@ async function withFixture<T>(pgAdmin: string, body: (fixture: Fixture) => Promi
     });
   } catch (error) {
     failures.push(error);
-  }
-  // Do not remove files a process may still have open when reaping itself failed.
-  if (exits.every((exit) => exit.status === "fulfilled")) {
-    try {
-      rmSync(circuitDir, { recursive: true, force: true });
-    } catch (error) {
-      failures.push(error);
-    }
   }
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) throw new AggregateError(failures, "refusal fixture operation and cleanup failed");
@@ -253,6 +243,59 @@ async function freePort(): Promise<number> {
       server.close((error) => (error ? reject(error) : resolve(address.port)));
     });
   });
+}
+
+async function withPausedReplication<T>(
+  pgUrl: string,
+  body: (url: string, isPaused: () => boolean, resume: () => void) => Promise<T>,
+): Promise<T> {
+  const url = new URL(pgUrl);
+  const upstream = { port: Number(url.port), host: url.hostname };
+  const sockets = new Set<Socket>();
+  let paused = false;
+  const { promise: gate, resolve: resume } = Promise.withResolvers<void>();
+  const server = createServer((incoming) => {
+    sockets.add(incoming);
+    incoming.on("close", () => sockets.delete(incoming));
+    incoming.on("error", () => incoming.destroy());
+    let startup = Buffer.alloc(0);
+    const readStartup = (chunk: Buffer) => {
+      startup = Buffer.concat([startup, chunk]);
+      if (startup.length < 4 || startup.length < startup.readUInt32BE(0)) return;
+      incoming.off("data", readStartup);
+      incoming.pause();
+      // The test cluster uses cleartext connections. Hold only logical replication so SQL
+      // introspection and shape backfills keep using the same real Postgres server.
+      const replication = startup.toString("utf8", 8, startup.readUInt32BE(0)).includes("replication\0database\0");
+      const forward = () => {
+        if (incoming.destroyed) return;
+        const outgoing = createConnection(upstream);
+        incoming.once("close", () => outgoing.destroy());
+        outgoing.on("error", () => incoming.destroy());
+        outgoing.on("close", () => incoming.destroy());
+        outgoing.write(startup);
+        incoming.pipe(outgoing).pipe(incoming);
+      };
+      if (replication) {
+        paused = true;
+        void gate.then(forward);
+      } else {
+        forward();
+      }
+    };
+    incoming.on("data", readStartup);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Postgres relay did not bind TCP");
+    url.port = String(address.port);
+    return await body(url.toString(), () => paused, resume);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    resume();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 async function withReplicaCluster<T>(body: (url: string) => Promise<T>): Promise<T> {
@@ -395,25 +438,85 @@ describe("process refusal and counts recovery paths", () => {
 
       // ADD COLUMN matches the fresh schema at restart, so it alone does not execute the xid
       // guard again. TRUNCATE is replayed unconditionally and independently qualifies that guard.
-      const truncateXid = await trigger(f.pgUrl, "TRUNCATE items; INSERT INTO items VALUES (5, 10, 'after truncate');");
+      const truncateXid = await trigger(
+        f.pgUrl,
+        "TRUNCATE items, other; INSERT INTO items VALUES (5, 10, 'after truncate');",
+      );
       await expectRebuild(restarted);
       expect(restarted.stderr()).toContain("TRUNCATE on public.items");
-      const replayed = f.spawn(env);
-      const replayedUrl = await replayed.waitForListening();
-      await waitFor(
-        async () => (await changes(f.dsUrl)).some((e) => e.headers.txid === truncateXid),
-        "TRUNCATE xid replay",
-      );
-      expect(replayed.stderr()).toContain("Not restarting again.");
-      expect(replayed.stderr()).toContain("boot seed snapshot already reflects");
-      // A replayed TRUNCATE also retires dependents created during replay (backlog 0006).
-      // Recreate only after its pgoutput handling has demonstrably completed.
-      const reseeded = await create(replayedUrl, "aggregate", { table: "items", fn: "count" });
-      await assertCounts(replayedUrl, reseeded, 1);
-      await withPg(f.pgUrl, async (c) => await c.query("INSERT INTO items VALUES (6, 20, 'still live')"));
-      await assertCounts(replayedUrl, reseeded, 2);
-      expect((await fetch(`${replayedUrl}/ready`)).status).toBe(200);
-      expect(replayed.proc.exitCode).toBeNull();
+      await withPausedReplication(f.pgUrl, async (pgUrl, isPaused, resume) => {
+        const replayed = f.spawn({ ...env, CIRCUITS_PG_URL: pgUrl });
+        const replayedUrl = await replayed.waitForListening();
+        await waitFor(isPaused, "the restarting engine's logical replication connection to be held");
+        expect((await fetch(`${replayedUrl}/shapes/${recovered.shapeId}`)).status).toBe(404);
+        expect((await fetch(`${replayedUrl}/shapes/${rows.shapeId}`)).status).toBe(404);
+        expect((await fetch(`${replayedUrl}/shapes/${other.shapeId}`)).status).toBe(404);
+        const reseeded = await create(replayedUrl, "aggregate", { table: "items", fn: "count" });
+        await assertCounts(replayedUrl, reseeded, 1);
+        const newRows = await create(replayedUrl, "shapes", { table: "items" });
+        expect([...(await foldStream(newRows.streamUrl)).keys()]).toEqual(["5"]);
+        const otherRows = await create(replayedUrl, "shapes", { table: "other" });
+        expect((await foldStream(otherRows.streamUrl)).size).toBe(0);
+        const sum = await create(replayedUrl, "aggregate", { table: "items", fn: "sum", col: "cohort" });
+        expect(Number((await foldStream(sum.streamUrl)).get("agg")?.value)).toBe(10);
+
+        resume();
+        await waitFor(
+          async () => (await changes(f.dsUrl)).some((e) => e.headers.txid === truncateXid),
+          "TRUNCATE xid replay",
+        );
+        expect(replayed.stderr()).toContain("Not restarting again.");
+        expect(replayed.stderr()).toContain("boot seed snapshot already reflects");
+        expect((await fetch(`${replayedUrl}/shapes/${reseeded.shapeId}`)).status).toBe(200);
+        expect((await fetch(`${replayedUrl}/shapes/${newRows.shapeId}`)).status).toBe(200);
+        await withPg(f.pgUrl, async (c) => {
+          await c.query("INSERT INTO items VALUES (6, 20, 'still live'); INSERT INTO other VALUES (2, 202)");
+        });
+        await assertCounts(replayedUrl, reseeded, 2);
+        await waitFor(async () => (await foldStream(newRows.streamUrl)).has("6"), "replacement shape live insert");
+        await waitFor(async () => (await foldStream(otherRows.streamUrl)).has("2"), "non-circuit shape live insert");
+        await waitFor(async () => Number((await foldStream(sum.streamUrl)).get("agg")?.value) === 30, "live sum");
+        expect((await fetch(`${replayedUrl}/ready`)).status).toBe(200);
+        expect(replayed.proc.exitCode).toBeNull();
+      });
+    });
+  });
+
+  it("retires stale shared subquery state and changes-only feeds when the outer snapshot is fresh", async () => {
+    await withFixture(adminUrl(), async (f) => {
+      await withPausedReplication(f.pgUrl, async (pgUrl, isPaused, resume) => {
+        const engine = f.spawn({ CIRCUITS_PG_URL: pgUrl });
+        const url = await engine.waitForListening();
+        await waitFor(isPaused, "logical replication to be held");
+        const shared = { col: "id", in: { table: "items", project: "id" } };
+        const old = await create(url, "shapes", { table: "other", where: shared });
+        expect((await foldStream(old.streamUrl)).has("1")).toBe(true);
+
+        const xid = await trigger(f.pgUrl, "TRUNCATE items; INSERT INTO items VALUES (2, 20)");
+        const stale = await create(url, "shapes", {
+          table: "other",
+          where: { and: [shared, { col: "n", op: "gt", value: 0 }] },
+        });
+        expect((await foldStream(stale.streamUrl)).size).toBe(0);
+        const fresh = await create(url, "shapes", {
+          table: "other",
+          where: {
+            col: "id",
+            in: { table: "items", project: "id", where: { col: "cohort", op: "gt", value: 0 } },
+          },
+        });
+        expect((await foldStream(fresh.streamUrl)).size).toBe(0);
+        const changesOnly = await create(url, "shapes", { table: "items", changesOnly: true });
+
+        resume();
+        await waitFor(async () => (await changes(f.dsUrl)).some((e) => e.headers.txid === xid), "TRUNCATE delivery");
+        for (const shape of [old, stale, changesOnly]) {
+          expect((await fetch(`${url}/shapes/${shape.shapeId}`)).status).toBe(404);
+        }
+        expect((await fetch(`${url}/shapes/${fresh.shapeId}`)).status).toBe(200);
+        await withPg(f.pgUrl, async (c) => await c.query("INSERT INTO items VALUES (1, 10)"));
+        await waitFor(async () => (await foldStream(fresh.streamUrl)).has("1"), "fresh node live membership flip");
+      });
     });
   });
 

@@ -4,10 +4,9 @@
 //! The triggers are the pgoutput `Relation` message (drift + identity regression), the pgoutput
 //! `Truncate` message, and the background reconciler below (DDL with no following DML — a backfill
 //! for a new shape would otherwise run against the stale schema). They all end in
-//! [`Engine::retire_dependents`]: every shape whose table IS `t`, plus every subquery shape whose
-//! predicate REFERENCES `t`, is purged — the stream closed then deleted (ADR-0007) — and clients
-//! recreate. Granularity is per table, never whole-engine: a migration on one table must not
-//! resync every table.
+//! the same retirement path. The dependent shapes include those on the table and subquery shapes
+//! that reference it. Retirement closes then deletes the affected streams (ADR-0007). TRUNCATE also
+//! checks whether each dependent had already captured its effects.
 //!
 //! ## Ordering, and the create that races it
 //!
@@ -38,11 +37,9 @@
 //! seed snapshot already reflects that transaction, the circuit is *correct* and there is nothing to
 //! rebuild ([`circuit_needs_rebuild`]). Only a trigger the seed does not cover restarts the process.
 //!
-//! For the same reason a replayed `TRUNCATE` on a **non**-circuit table re-retires that table's
-//! shapes, including shapes created after the boot that already reflect the truncation. The engine
-//! cannot tell them apart: a shape's snapshot gate lives inside the sequencer's executor state, not
-//! on its record. The window is bounded by the acknowledgement interval (1 s) and the cost is one
-//! spurious resync — the same cost the ADR already charges for a truncate.
+//! A completed shape whose original seed covers a `TRUNCATE` can keep its stream. Pending
+//! creates, changes-only feeds and restored shapes without their original seed have no such
+//! proof. Subquery shapes also need coverage in every affected shared inner node.
 //!
 //! ## When resolution fails
 //!
@@ -103,7 +100,7 @@ fn jitter(base: std::time::Duration) -> std::time::Duration {
 /// evidence, so rebuild.
 fn circuit_needs_rebuild(gate: Option<&crate::pg::SnapshotGate>, txn: Option<TxnRef>) -> bool {
     match (gate, txn) {
-        (Some(gate), Some(txn)) => !gate.should_skip(0, Some(u64::from(txn.xid))),
+        (Some(gate), Some(txn)) => !gate.should_skip(txn.commit_lsn, Some(u64::from(txn.xid))),
         _ => true,
     }
 }
@@ -422,26 +419,39 @@ impl Engine {
         Ok(None)
     }
 
-    /// `TRUNCATE`: the schema is unchanged, but every shape, aggregate and subquery node over the
-    /// table holds rows that no longer exist and the engine has no copy from which to synthesise
-    /// the deletes. Retire the dependents; clients recreate and backfill the (now empty) table.
+    /// `TRUNCATE` leaves the schema unchanged. A stale shape, aggregate or subquery node can still
+    /// refer to removed rows, so retire affected streams without coverage and let their clients
+    /// recreate from Postgres.
     ///
     /// A counts pipeline over the table is in the same position and cannot be reseeded at runtime,
     /// so a truncate of a circuit-served table restarts the process — unless the boot seed already
     /// reflects the truncating transaction, which is exactly the replay case.
-    pub(crate) async fn handle_truncate(&self, tables: Vec<(TableRef, u32)>, txn: Option<TxnRef>) {
+    pub(crate) async fn handle_truncate(&self, mut tables: Vec<(TableRef, u32)>, txn: Option<TxnRef>) {
+        let comparable_txn =
+            txn.filter(|txn| self.epoch_binding().is_some_and(|binding| binding.timeline_id == txn.timeline));
+        let mut resolved = Vec::new();
+        tables.sort_unstable();
         for (table, relation_oid) in tables {
+            if resolved.last().is_some_and(|(seen, _)| *seen == table) {
+                continue;
+            }
             // Same lock as a drift resolution: a create must not register between the enumeration
             // and the retirements.
-            let _guard = self.begin_resolve(&table).await;
+            let guard = self.begin_resolve(&table).await;
             // A reconciler may have swapped the relation while this truncate waited for the lock.
             let current_oid = self.tables_shared.read().unwrap().get(&table).and_then(TableSchema::relation_oid);
             if current_oid != Some(relation_oid) {
                 continue;
             }
-            tracing::warn!("TRUNCATE on {table}: retiring every dependent shape");
-            self.retire_dependents(&table, "TRUNCATE").await;
-            self.exit_if_circuit_served(&table, "TRUNCATE", txn).await;
+            resolved.push((table, guard));
+        }
+        for (table, _) in &resolved {
+            self.retire_dependents_except_seeded(table, "TRUNCATE", comparable_txn).await;
+        }
+        // Finish retirements on every affected table before any counts pipeline can exit.
+        // Their create gates stay closed until all restart decisions have been made.
+        for (table, _) in &resolved {
+            self.exit_if_circuit_served(table, "TRUNCATE", txn).await;
         }
     }
 
@@ -571,22 +581,42 @@ impl Engine {
     /// table's resolve lock across the whole thing. Together that is what makes a concurrent create
     /// either visible here (and purged, then refused by its own closing check) or refused outright.
     async fn retire_dependents(&self, table: &TableRef, why: &str) {
+        self.retire_dependents_except_seeded(table, why, None).await;
+    }
+
+    async fn retire_dependents_except_seeded(&self, table: &TableRef, why: &str, txn: Option<TxnRef>) {
         // Every trigger funnels through here exactly once, so this is the whole `schema_drift_total`
         // count: tables whose dependents were retired, whatever noticed.
         crate::metrics::metrics().schema_drift.fetch_add(1, Ordering::Relaxed);
-        let ids: Vec<String> = {
+        let (mut ids, check_subqueries) = {
             let mut st = self.state.lock().await;
-            let ids = st
-                .shapes
-                .values()
-                .filter(|rec| {
-                    rec.table == *table || rec.where_json.as_ref().is_some_and(|w| referenced_tables(w).contains(table))
-                })
-                .map(|rec| rec.id.clone())
-                .collect();
+            let lives = self.lives.lock().unwrap();
+            let arr_gates = self.arr_gates.read().unwrap();
+            let mut ids = Vec::new();
+            let mut check_subqueries = Vec::new();
+            for rec in st.shapes.values().filter(|rec| {
+                rec.table == *table || rec.where_json.as_ref().is_some_and(|w| referenced_tables(w).contains(table))
+            }) {
+                let seed = txn.zip(lives.get(&rec.id).and_then(|life| life.truncate_seed.as_ref()));
+                match seed {
+                    Some((txn, TruncateSeed::Snapshot(gate))) if gate.covers_truncate(txn) => {}
+                    Some((txn, TruncateSeed::CountsCircuit))
+                        if arr_gates.get(table).is_some_and(|gate| gate.covers_truncate(txn)) => {}
+                    Some((_, TruncateSeed::Subquery)) => check_subqueries.push(rec.id.clone()),
+                    _ => ids.push(rec.id.clone()),
+                }
+            }
             *st.schema_gen.entry(table.clone()).or_insert(0) += 1;
-            ids
+            (ids, check_subqueries)
         };
+        // The resolve guard prevents a replacement from registering. Look up only affected
+        // subqueries and release the registry before teardown acquires its lock again.
+        if let Some(txn) = txn
+            && !check_subqueries.is_empty()
+        {
+            let registry = self.subqueries.lock().await;
+            ids.extend(check_subqueries.into_iter().filter(|id| !registry.covers_truncate(id, table, txn)));
+        }
         if ids.is_empty() {
             tracing::info!("{why} on {table}: no dependent shapes to retire");
             return;
@@ -880,15 +910,17 @@ mod tests {
     /// the previous restart, and exiting again is an exit loop.
     #[test]
     fn a_transaction_the_seed_already_reflects_does_not_rebuild_the_circuit() {
+        let txn = TxnRef { xid: 42, commit_lsn: 0x20, timeline: 1 };
         // `passthrough` skips nothing (it is the no-backfill gate), so it always rebuilds.
         let never_visible = SnapshotGate::passthrough();
-        assert!(circuit_needs_rebuild(Some(&never_visible), Some(TxnRef { xid: 42 })));
+        assert!(circuit_needs_rebuild(Some(&never_visible), Some(txn)));
 
         // A snapshot whose xmin is above the trigger's xid HAS already absorbed it.
-        let after = SnapshotGate::parse("100:100:", "0/0");
-        assert!(!circuit_needs_rebuild(Some(&after), Some(TxnRef { xid: 42 })));
+        let after = SnapshotGate::parse_with_horizon("100:100:", "0/20", "0/30");
+        assert!(!circuit_needs_rebuild(Some(&after), Some(txn)));
         // ...and one taken before it has not.
-        assert!(circuit_needs_rebuild(Some(&after), Some(TxnRef { xid: 200 })));
+        assert!(circuit_needs_rebuild(Some(&after), Some(TxnRef { xid: 200, ..txn })));
+        assert!(circuit_needs_rebuild(Some(&after), Some(TxnRef { commit_lsn: 0x30, ..txn })));
     }
 
     /// No transaction context (the reconciler, a retry task) is no evidence, so the safe answer is
@@ -897,7 +929,7 @@ mod tests {
     fn without_evidence_the_circuit_is_rebuilt() {
         let after = SnapshotGate::parse("100:100:", "0/0");
         assert!(circuit_needs_rebuild(Some(&after), None));
-        assert!(circuit_needs_rebuild(None, Some(TxnRef { xid: 1 })));
+        assert!(circuit_needs_rebuild(None, Some(TxnRef { xid: 1, commit_lsn: 1, timeline: 1 })));
         assert!(circuit_needs_rebuild(None, None));
     }
 }

@@ -675,8 +675,9 @@ the reconciler, not on the wire.)
 regressed from `FULL`, which is re-asserted first) re-introspects the table, **retires every
 dependent shape** — including aggregates and any subquery shape whose predicate references it — by
 closing then deleting their streams, swaps the compiled schema everywhere, and records
-`schemaChanged` in the durable catalog. **`TRUNCATE`** retires the same dependents and stops there:
-nothing about the schema changed, so there is nothing to re-introspect, swap or record. Clients treat
+`schemaChanged` in the durable catalog. **`TRUNCATE`** retires dependents that may still contain
+pre-truncation data. If the engine replays the transaction after a restart, a replacement whose
+seed provably includes the truncation keeps its handle and continues streaming. Clients treat
 the closed stream exactly as they treat eviction: re-subscribe, and the new shape backfills through
 the new schema. A create that was already in flight when a drift retired its table is refused
 (`schema of <t> changed during creation; retry`) and rolled back rather than installed against a

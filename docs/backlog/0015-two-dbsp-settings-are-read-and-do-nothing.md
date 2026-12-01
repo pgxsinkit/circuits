@@ -1,10 +1,18 @@
 # 0015 — Two dbsp settings are read, logged and do nothing
 
-Status: candidate (recorded 2026-09-29)
+Status: resolved (2026-12-01)
 Opened: 2026-09-29 · Area: `apps/engine/src/config.rs` (`dbsp.dir`, `dbsp.checkpoint_every`),
 `apps/engine/src/main.rs`
-Reopen trigger: an operator who sets either and expects an effect, or the next change to the
-engine's configuration.
+Reopen trigger: the counts circuit gains persistent state that needs an operator-configured
+directory or checkpoint cadence.
+
+## Resolution
+
+Removed both environment reads, their defaults, the configuration fields and assertions, and
+the startup message advertising a state directory. The counts recovery fixture also stopped
+creating an unused directory. A search of the Circuits, pgxsinkit and Toposophia checkouts
+found no deployment manifest setting either variable. Counts still reseed from Postgres, and
+`CIRCUITS_SUBQ_STORAGE_DIR` still selects the membership circuit's spill directory.
 
 ## The fact
 

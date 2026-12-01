@@ -407,7 +407,9 @@ Two caveats worth knowing rather than discovering:
   re-introspects the table and **retires every shape that depends on it**: the streams are closed and
   deleted, and clients re-subscribe and backfill through the new schema. Rows already on a stream can
   never gain a new column, so this is enforced rather than hoped for. `TRUNCATE` retires the same
-  shapes (the engine holds no row copy from which to synthesise the deletes). Other tables' shapes
+  shapes (the engine holds no row copy from which to synthesise the deletes). If PostgreSQL
+  redelivers the truncation, a replacement shape keeps its stream when its seed covers that
+  transaction. Other tables' shapes
   are untouched. A shape creation that overlapped the migration is refused with
   `schema of <t> changed during creation; retry` rather than being served over the old schema.
   One exception: a table with a counts pipeline (`CIRCUITS_DBSP_COUNTS`) has no runtime

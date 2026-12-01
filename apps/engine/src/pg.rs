@@ -990,7 +990,9 @@ pub struct SnapshotGate {
     pub lsn: u64,
     xmin: u64,
     xmax: u64,
-    xip: std::collections::HashSet<u64>,
+    // Shared by the executor and retirement proof. Keep the durable representation as a set.
+    #[serde(serialize_with = "serialize_snapshot_xip", deserialize_with = "deserialize_snapshot_xip")]
+    xip: Arc<std::collections::HashSet<u64>>,
     /// WAL insertion position captured with the snapshot. Legacy catalog gates default to zero.
     #[serde(default)]
     horizon: u64,
@@ -999,7 +1001,7 @@ pub struct SnapshotGate {
 impl HeapSize for SnapshotGate {
     /// Only `xip` (the in-progress xid set) owns heap; `lsn`/`xmin`/`xmax` are inline `u64`s.
     fn heap_bytes(&self) -> usize {
-        self.xip.heap_bytes()
+        if Arc::strong_count(&self.xip) == 1 { self.xip.heap_bytes() } else { 0 }
     }
 }
 
@@ -1020,7 +1022,7 @@ impl SnapshotGate {
             .next()
             .map(|s| s.split(',').filter_map(|x| x.trim().parse::<u64>().ok()).map(mask).collect())
             .unwrap_or_default();
-        SnapshotGate { lsn: lsn_to_u64(lsn), xmin, xmax, xip, horizon: 0 }
+        SnapshotGate { lsn: lsn_to_u64(lsn), xmin, xmax, xip: Arc::new(xip), horizon: 0 }
     }
 
     pub fn parse_with_horizon(snapshot: &str, lsn: &str, horizon: &str) -> Self {
@@ -1052,6 +1054,24 @@ impl SnapshotGate {
             None => commit_lsn != 0 && self.lsn != 0 && commit_lsn < self.lsn,
         }
     }
+
+    /// Require both a real xid comparison and its WAL horizon before preserving a stream.
+    pub(crate) fn covers_truncate(&self, txn: crate::replication::TxnRef) -> bool {
+        self.horizon != 0 && txn.commit_lsn != 0 && self.should_skip(txn.commit_lsn, Some(u64::from(txn.xid)))
+    }
+}
+
+fn serialize_snapshot_xip<S: serde::Serializer>(
+    xip: &std::collections::HashSet<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(xip, serializer)
+}
+
+fn deserialize_snapshot_xip<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<std::collections::HashSet<u64>>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Arc::new)
 }
 
 /// PostgreSQL's TransactionIdPrecedes: the modulo-2^32 difference interpreted as signed.
@@ -1632,6 +1652,13 @@ mod tests {
         let legacy: SnapshotGate =
             serde_json::from_str(r#"{"lsn":256,"xmin":100,"xmax":110,"xip":[103]}"#).expect("old catalog gate");
         assert!(legacy.should_skip(0x200, Some(99)), "no horizon recorded: xid-only, as before");
+
+        let truncate = crate::replication::TxnRef { xid: 99, commit_lsn: 0x170, timeline: 1 };
+        assert!(g.covers_truncate(truncate));
+        assert!(!g.covers_truncate(crate::replication::TxnRef { commit_lsn: 0x180, ..truncate }));
+        assert!(!g.covers_truncate(crate::replication::TxnRef { commit_lsn: 0, ..truncate }));
+        assert!(!g.covers_truncate(crate::replication::TxnRef { xid: 103, ..truncate }));
+        assert!(!legacy.covers_truncate(truncate));
     }
 
     /// The boot taxonomy IS the contract: a fatal class must never be retried into an invisible

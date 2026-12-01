@@ -17,7 +17,7 @@ use crate::ds::{DsClient, Envelope, EnvelopeHeaders};
 use crate::heap_size::HeapSize;
 use crate::metrics::{Timer, metrics};
 use crate::predicate::{CompiledPredicate, PredicateJson};
-use crate::retention::{EvictReason, Evicted, LifeState, RetentionConfig, ShapeLife, SweepShape};
+use crate::retention::{EvictReason, Evicted, LifeState, RetentionConfig, ShapeLife, SweepShape, TruncateSeed};
 use crate::schema::{Schema, SharedTables, TableSchema, compile_schema};
 use crate::subquery::{SubqueryRegistry, predicate_has_subquery, referenced_tables};
 use crate::table_ref::{TableRef, TableSelector};

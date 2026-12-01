@@ -96,7 +96,6 @@ async fn main() -> Result<()> {
                 config.replay,
             );
             // The dbsp arrangement circuit is mandatory infrastructure — always configured.
-            tracing::info!("dbsp arrangements: dir {}", config.dbsp.dir.display());
             engine.set_dbsp_config(config.dbsp.clone());
             // Large transactions (ADR-0003): the ingestor's buffer spills past the memory cap and
             // appends the commit in chunks. Must be set before `setup_postgres` spawns the ingestor.

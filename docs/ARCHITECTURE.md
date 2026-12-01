@@ -217,8 +217,8 @@ and the primary key — and Postgres re-sends a `Relation` message after DDL, so
 compared with it. Four triggers reach one **retirement**: a fingerprint difference, a replica identity
 that is no longer FULL, a `TRUNCATE`, and the reconciler (`CIRCUITS_SCHEMA_RECONCILE_SECS`,
 default 60 s — for DDL with no following DML, and for the primary key, which the wire cannot describe).
-Every dependent of the table — shapes, aggregates, subquery shapes whose predicate references it — is
-purged by closing then deleting its stream. A same-name replacement changes the relation OID even
+Retirement closes and then deletes the streams of affected shapes, aggregates and subquery shapes
+whose predicate references the table. A same-name replacement changes the relation OID even
 when its schema and replica identity are identical. The decoder compares the OID on every cached
 row change and `TRUNCATE` to the active relation. A replacement whose metadata is already cached
 can start decoding as soon as the engine installs its schema.
@@ -227,8 +227,12 @@ Drift additionally **re-introspects** the table, swaps the compiled schema in ev
 view, the engine registry, the subquery registry), drops the sequencer's executor for it, and records
 `schemaChanged` in the catalog; an identity regression re-asserts `REPLICA IDENTITY FULL` first (with a
 bounded lock wait, so one long reader cannot stall all ingest). `TRUNCATE` does none of that — nothing
-about the schema changed. The ingestor **awaits** the handling before decoding further messages, so the
-post-DDL DML is decoded against the new schema and no dependent is still being maintained when it lands.
+about the schema changed. A replayed `TRUNCATE` preserves a stream whose completed seed already
+includes that transaction. A plain shape can use the original snapshot retained in the catalog.
+A new count served by a circuit uses its table's counts seed. A subquery must prove visibility
+for its outer seed and every affected inner node, including shared nodes seeded earlier. A
+changes-only feed or a shape without that proof is retired. The ingestor **awaits** the handling
+before decoding further messages, so the post-DDL DML is decoded against the new schema.
 
 Retire-then-swap leaves one race — a create already out at Postgres when the retirement enumerates its
 victims. Two things close it: a per-table **schema generation** bumped inside that same critical
@@ -771,10 +775,10 @@ bullet). Neither circuit checkpoints: both reseed on boot.
 | `CIRCUITS_SUBQ_STORAGE_CACHE_MIB` | `64`              | storage buffer-cache budget, in MiB, TOTAL (dbsp uses the value verbatim, not multiplied by workers/thread-types). Bounds dbsp's own unset-default, which for this circuit's 1-worker layout would be 512 MiB (256 MiB × 1 worker × 2 thread-types). |
 | `CIRCUITS_SUBQ_MIN_STORAGE_KB`    | `128`             | spine batches above this size page to disk.                                                                                                                                                                                                          |
 
-(The former `CIRCUITS_DBSP_DIR`/`_CACHE_MIB`/`_MIN_STORAGE_KB`/`_MAX_RSS_MB`/
-`_CHECKPOINT_SECS`/`_INDEXES` storage knobs are deprecated no-ops: there is no on-disk circuit
-state to tune. `CIRCUITS_FEED_TRACE` is likewise removed — the feed relation now lives
-host-side (Phase 2), so there is no enumeration copy left to toggle.)
+The counts circuit reseeds from Postgres at startup. Its former `CIRCUITS_DBSP_DIR` and
+`CIRCUITS_DBSP_CHECKPOINT_SECS` settings have been removed. The remaining `CIRCUITS_DBSP_CACHE_MIB`,
+`CIRCUITS_DBSP_MIN_STORAGE_KB`, `CIRCUITS_DBSP_MAX_RSS_MB` and `CIRCUITS_DBSP_INDEXES` settings
+are deprecated no-ops. `CIRCUITS_FEED_TRACE` was removed when the feed relation moved host-side.
 
 - **Observability**: `/graph` carries an `arrangements` section — the counts pipelines as
   stable-id nodes (`arr:input:<table>`, `arr:counts:<table>`, with seeded flags) plus a

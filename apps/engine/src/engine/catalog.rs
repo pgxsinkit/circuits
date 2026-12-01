@@ -1274,6 +1274,8 @@ impl Engine {
             let mut st = self.state.lock().await;
             for (id, (rec, sig, subs, dormant, _, seed)) in install {
                 st.shapes.insert(id.clone(), rec.clone());
+                let truncate_seed =
+                    seed.as_ref().filter(|_| !rec.changes_only).map(|seed| TruncateSeed::Snapshot(seed.gate.clone()));
                 if let Some(sig) = sig {
                     // Restored feeds are live immediately (their streams already hold data).
                     let (ready_tx, ready_rx) = tokio::sync::watch::channel(ShareOutcome::Ready);
@@ -1304,11 +1306,14 @@ impl Engine {
                                     gate,
                                     source_floor: seed.as_ref().and_then(|s| s.source_floor),
                                 },
+                                truncate_seed,
                             },
                         );
                     }
                     None => {
-                        self.lives.lock().unwrap().insert(id.clone(), ShapeLife::active());
+                        let mut life = ShapeLife::active();
+                        life.truncate_seed = truncate_seed;
+                        self.lives.lock().unwrap().insert(id.clone(), life);
                         resume.push((rec, seed));
                     }
                 }

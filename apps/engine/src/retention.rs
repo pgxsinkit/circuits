@@ -182,6 +182,13 @@ impl HeapSize for LifeState {
     }
 }
 
+/// The seed that established the stream, published only once creation has completed.
+pub(crate) enum TruncateSeed {
+    Snapshot(crate::pg::SnapshotGate),
+    CountsCircuit,
+    Subquery,
+}
+
 /// Per-shape lifecycle record.
 pub struct ShapeLife {
     /// Last engine-visible read/touch (shape create/join, stream read, rows/log fold). Drives both the idle timer and the LRU eviction order. Direct
@@ -189,6 +196,7 @@ pub struct ShapeLife {
     /// subscription (refcount ≥ 1), which also blocks dormancy.
     pub last_read: Instant,
     pub state: LifeState,
+    pub(crate) truncate_seed: Option<TruncateSeed>,
 }
 
 impl Drop for ShapeLife {
@@ -202,15 +210,18 @@ impl Drop for ShapeLife {
 }
 
 impl HeapSize for ShapeLife {
-    /// `last_read` (`Instant`) is inline (no heap).
     fn heap_bytes(&self) -> usize {
         self.state.heap_bytes()
+            + match &self.truncate_seed {
+                Some(TruncateSeed::Snapshot(gate)) => gate.heap_bytes(),
+                _ => 0,
+            }
     }
 }
 
 impl ShapeLife {
     pub fn active() -> Self {
-        ShapeLife { last_read: Instant::now(), state: LifeState::Active }
+        ShapeLife { last_read: Instant::now(), state: LifeState::Active, truncate_seed: None }
     }
 }
 

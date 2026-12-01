@@ -1,8 +1,29 @@
 # 0006 — A TRUNCATE replayed after a crash re-retires the table's shapes
 
-Status: candidate (recorded 2026-08-22)
+Status: resolved for shapes with proven seed coverage (2026-12-01)
 Opened: 2026-08-22 · Area: `apps/engine/src/engine/drift.rs`, `apps/engine/src/engine/retirement.rs`, the catalog record
-Reopen trigger: clients seen re-syncing a table after an engine crash, with a TRUNCATE in the change log just before it.
+Reopen trigger: a stream with a proven post-truncation seed disappears on replay, or a stream
+retains pre-truncation data after replay.
+
+## Reproduction and repair
+
+The native counts-recovery test now holds the restarted engine's logical replication connection
+while allowing normal SQL and shape creation. Before the fix, the replacement count reported
+one and the replacement row stream contained exactly the row inserted after the truncation.
+Releasing replication retired both shapes and the count handle returned 404.
+
+Retirement now checks the transaction against the completed seed for each dependent. A plain
+shape can also recover its original seed from the existing catalog. Circuit counts use the
+counts snapshot. A subquery checks the outer snapshot and each affected inner node because
+another shape may already be using an older node. An in-flight create, a changes-only feed,
+or a restored stream without the original proof still takes the conservative retirement path.
+The counts circuit keeps its own restart check.
+
+The fixed test truncates two tables in one statement. Old handles on both tables have retired
+before the counts circuit restarts. The replacement row, count and sum streams survive replay
+and incorporate the next insert. A second test preserves a fully reseeded subquery, rejects a
+replacement that reused a stale shared inner node, and verifies the survivor's next membership
+change. Both tests use PostgreSQL 19 and the native engine and log server.
 
 Carried over on 2026-09-29 from issue #12 of `pgxsinkit/electric-circuits`, the repository the engine
 came from. Checked against the code on that day: still true.
@@ -31,8 +52,7 @@ Replay correctly logged that its boot seed already reflected the transaction and
 exit, but retired the new aggregate; its subsequent graph placement assertion found no registered
 shape. ADD COLUMN recovery and both fatal boot-refusal cases had passed in that same run.
 
-The 0007 fixture now waits for the triggering xid to reach the change log before creating the
-replacement. This isolates circuit restart/re-seed qualification; it does not fix the redundant
-retirement recorded here. The observation used deliberate counts-pipeline exit 75 followed by
-restart, not an independently injected power-loss or one-second slot-ack crash. No durable-data
-corruption was observed, and this entry remains a candidate with its resync consequence.
+At the time, the 0007 fixture waited for the triggering xid to reach the change log before
+creating the replacement. That allowed it to qualify circuit restart and reseeding. The
+observation used a deliberate counts-pipeline exit 75 followed by restart. The observed client
+cost was an extra resync.

@@ -225,9 +225,13 @@ To exercise dormancy and eviction fast, boot with second-scale knobs
 - **Schema drift, `TRUNCATE` and a replica-identity regression retire that table's dependents**
   (ADR 0005; `engine/drift.rs`). The compiled schema carries a fingerprint (relation OID,
   `attnum`-ordered `(name, type oid, typmod)`, `relreplident` and primary key). A pgoutput `Relation`
-  that disagrees with it, a `TRUNCATE`, or a difference found by the
+  that disagrees with it or a difference found by the
   `CIRCUITS_SCHEMA_RECONCILE_SECS` reconciler retires every shape on the table and every subquery
-  shape referencing it. Drift also re-introspects and swaps the schema in all holders.
+  shape referencing it. For `TRUNCATE`, preserve a stream only when its completed seed already
+  includes the truncating transaction. Check xid visibility and the commit record against the
+  snapshot's WAL horizon on the same timeline. A subquery also needs coverage in each affected
+  inner node. A pending create or a stream without seed evidence takes the retirement path.
+  Drift also re-introspects and swaps the schema in all holders.
   The ingestor awaits the handling inline, so
   post-DDL DML decodes against the new schema. The decoder checks cached DML and `TRUNCATE` relation
   OIDs against the current schema. The schema digest on each queued envelope includes that OID,

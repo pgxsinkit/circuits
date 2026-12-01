@@ -423,6 +423,7 @@ impl Engine {
                         creating.rollback().await;
                         return Err(e);
                     }
+                    self.remember_truncate_seed(&id, TruncateSeed::Subquery);
                     creating.complete();
                     let _ = ready_tx.send(ShareOutcome::Ready);
                     trace_lifecycle(
@@ -545,6 +546,7 @@ impl Engine {
         };
         match outcome {
             Ok(seed) => {
+                let truncate_seed = (!changes_only && self.pg_url.is_some()).then(|| seed.gate.clone());
                 // The create's work is done, but it may have overlapped a degradation — its stream is
                 // then already reaped and the handle would be dead on arrival. Refuse instead of
                 // answering success (see `ensure_create_not_degraded`).
@@ -570,6 +572,9 @@ impl Engine {
                     let _ = share_tx.send(ShareOutcome::Raced);
                     creating.rollback().await;
                     return Err(e);
+                }
+                if let Some(gate) = truncate_seed {
+                    self.remember_truncate_seed(&id, TruncateSeed::Snapshot(gate));
                 }
                 creating.complete();
                 let _ = share_tx.send(ShareOutcome::Ready);
@@ -800,6 +805,7 @@ impl Engine {
                             creating.rollback().await;
                             return Err(e);
                         }
+                        self.remember_truncate_seed(&id, TruncateSeed::CountsCircuit);
                         creating.complete();
                         let _ = share_tx.send(ShareOutcome::Ready);
                         trace_lifecycle(
@@ -893,7 +899,7 @@ impl Engine {
         )
         .await;
         match outcome {
-            Ok(_) => {
+            Ok(seed) => {
                 // The create's work is done, but it may have overlapped a degradation — its stream is
                 // then already reaped and the handle would be dead on arrival. Refuse instead of
                 // answering success (see `ensure_create_not_degraded`).
@@ -914,6 +920,9 @@ impl Engine {
                     let _ = share_tx.send(ShareOutcome::Raced);
                     creating.rollback().await;
                     return Err(e);
+                }
+                if self.pg_url.is_some() {
+                    self.remember_truncate_seed(&id, TruncateSeed::Snapshot(seed.gate));
                 }
                 creating.complete();
                 let _ = share_tx.send(ShareOutcome::Ready);
@@ -1154,6 +1163,12 @@ impl Engine {
             }
             trace_lifecycle(&self.trace_tx, crate::trace::GraphLifecycle::ShapeDropped { shape: id.to_string() });
             tracing::info!("purged shape {id} (forced)");
+        }
+    }
+
+    fn remember_truncate_seed(&self, id: &str, seed: TruncateSeed) {
+        if let Some(life) = self.lives.lock().unwrap().get_mut(id) {
+            life.truncate_seed = Some(seed);
         }
     }
 

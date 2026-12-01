@@ -856,6 +856,30 @@ impl SubqueryRegistry {
         self.nodes.len()
     }
 
+    /// A materialized outer snapshot can be fresh while a shared node still contains
+    /// contributions from before the truncate. Every dependent node needs its own proof.
+    pub(crate) fn covers_truncate(&self, id: &str, table: &TableRef, txn: crate::replication::TxnRef) -> bool {
+        let Some(shape) = self.shapes.get(id) else { return false };
+        if !shape.gate.covers_truncate(txn) {
+            return false;
+        }
+        let mut leaves = collect_in_leaves(&shape.pred);
+        let mut visited = HashSet::new();
+        while let Some(leaf) = leaves.pop() {
+            let Some(node) = self.nodes.get(&leaf.sig) else { return false };
+            if !visited.insert(leaf.sig) {
+                continue;
+            }
+            let affected = node.inner_table == *table
+                || node.where_json.as_ref().is_some_and(|pred| referenced_tables(pred).contains(table));
+            if affected && !node.gate.covers_truncate(txn) {
+                return false;
+            }
+            leaves.extend(collect_in_leaves(&node.pred));
+        }
+        true
+    }
+
     /// The live **inner-set index** of one node (the visualizer's "see the index" view): up to `cap`
     /// `(value, contributor-count)` pairs, most-shared first, plus the true distinct count, refcount, and
     /// whether the list was truncated. This is the actual engine-maintained set, not derivable from topology.

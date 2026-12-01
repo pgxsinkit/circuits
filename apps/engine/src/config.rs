@@ -64,9 +64,6 @@ pub struct Config {
 /// Settings for the dbsp arrangement layer (all under `CIRCUITS_DBSP*`).
 #[derive(Clone, Debug)]
 pub struct DbspConfig {
-    /// State directory (`CIRCUITS_DBSP_DIR`; default `./data/dbsp/<slot>` — slot-keyed so parallel
-    /// engines and different source databases never share dbsp state).
-    pub dir: std::path::PathBuf,
     /// Storage-cache budget in MiB (`CIRCUITS_DBSP_CACHE_MIB`).
     pub cache_mib: Option<usize>,
     /// Spill threshold in KiB (`CIRCUITS_DBSP_MIN_STORAGE_KB`; default 1024 = 1 MiB;
@@ -74,9 +71,6 @@ pub struct DbspConfig {
     pub min_storage_bytes: Option<usize>,
     /// Memory ceiling in MiB driving dbsp's pressure-based spilling (`CIRCUITS_DBSP_MAX_RSS_MB`).
     pub max_rss_bytes: Option<u64>,
-    /// Checkpoint cadence in seconds (`CIRCUITS_DBSP_CHECKPOINT_SECS`; default 60; 0 = only
-    /// at shutdown).
-    pub checkpoint_every: Option<Duration>,
     /// Extra lookup indexes beyond the per-table primary key: `table.column[,table.column…]`
     /// (`CIRCUITS_DBSP_INDEXES`). Deprecated and ignored. The table part may itself be
     /// qualified (`schema.name.column`), so the COLUMN is split off the END.
@@ -195,12 +189,6 @@ impl Config {
         // row data lives in Postgres, not here. `_INDEXES` is deprecated and ignored (it configured
         // the removed per-table row arrangements); empty `_INDEXES`/`_COUNTS` are valid.
         let dbsp = DbspConfig {
-            // Default dir is keyed by the replication slot: dbsp state is only valid for the
-            // database identity it was built from, and parallel engines (conformance harnesses)
-            // get disjoint state dirs for free.
-            dir: g("CIRCUITS_DBSP_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::Path::new("./data").join("dbsp").join(&slot)),
             cache_mib: g("CIRCUITS_DBSP_CACHE_MIB").and_then(|s| s.trim().parse().ok()),
             min_storage_bytes: Some(
                 g("CIRCUITS_DBSP_MIN_STORAGE_KB").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1024) * 1024,
@@ -208,11 +196,6 @@ impl Config {
             max_rss_bytes: g("CIRCUITS_DBSP_MAX_RSS_MB")
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .map(|mb| mb * 1024 * 1024),
-            checkpoint_every: match g("CIRCUITS_DBSP_CHECKPOINT_SECS").and_then(|s| s.trim().parse::<u64>().ok()) {
-                Some(0) => None,
-                Some(s) => Some(Duration::from_secs(s)),
-                None => Some(Duration::from_secs(60)),
-            },
             indexes: g("CIRCUITS_DBSP_INDEXES")
                 .unwrap_or_default()
                 .split(',')
@@ -515,25 +498,20 @@ mod tests {
     #[test]
     fn dbsp_circuit_is_always_built() {
         // The circuit is mandatory infrastructure: no on/off flag. With nothing configured it
-        // still resolves, with an empty index/counts config and a slot-keyed default state dir.
+        // still resolves, with an empty index/counts config.
         let c = cfg(&[]);
         assert!(c.dbsp.indexes.is_empty(), "empty _INDEXES is valid");
         assert!(c.dbsp.counts.is_empty(), "empty _COUNTS is valid");
-        assert!(c.dbsp.dir.ends_with("dbsp/circuits"), "default dir is slot-keyed: {:?}", c.dbsp.dir);
-        assert_eq!(c.dbsp.checkpoint_every, Some(Duration::from_secs(60)));
         assert_eq!(c.dbsp.min_storage_bytes, Some(1024 * 1024));
     }
 
     #[test]
     fn dbsp_tunables_parse() {
         let c = cfg(&[
-            ("CIRCUITS_DBSP_DIR", "/tmp/dbsp"),
             ("CIRCUITS_DBSP_INDEXES", "todos.list_id, list_members.user_id"),
             ("CIRCUITS_DBSP_COUNTS", "todos:list_id+done"),
-            ("CIRCUITS_DBSP_CHECKPOINT_SECS", "0"),
             ("CIRCUITS_DBSP_MIN_STORAGE_KB", "2048"),
         ]);
-        assert_eq!(c.dbsp.dir, std::path::PathBuf::from("/tmp/dbsp"));
         assert_eq!(
             c.dbsp.indexes,
             vec![
@@ -545,7 +523,6 @@ mod tests {
             c.dbsp.counts,
             vec![(TableRef::parse("public.todos").unwrap(), vec!["list_id".to_string(), "done".to_string()])]
         );
-        assert_eq!(c.dbsp.checkpoint_every, None, "0 means checkpoint only at shutdown");
         assert_eq!(c.dbsp.min_storage_bytes, Some(2048 * 1024));
     }
 
